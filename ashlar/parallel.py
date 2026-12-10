@@ -61,6 +61,17 @@ def _signal_exit_code(exitcodes):
     return 128 + signals[0] if signals else None
 
 
+def _make_tmpdir():
+    cwd = os.getcwd()
+    try:
+        return tempfile.mkdtemp(prefix="ashlar-pool-", dir=cwd)
+    except PermissionError as e:
+        raise PermissionError(
+            f"ashlar: --jobs > 1 keeps worker files in the working directory, but {cwd}"
+            " is not writable; run from a writable directory"
+        ) from e
+
+
 class TilePool:
     """Runs fn(context, item) over items, inline (jobs <= 1) or in spawned workers.
 
@@ -90,12 +101,12 @@ class TilePool:
         if self.jobs <= 1:
             return self._imap_inline(fn, context, items)
         if self._executor is None:
+            self.tmpdir = _make_tmpdir()
             # A JVM does not survive fork, so workers must be spawned.
             self._executor = concurrent.futures.ProcessPoolExecutor(
                 self.jobs, mp_context=multiprocessing.get_context("spawn"),
                 initializer=_init_worker,
             )
-            self.tmpdir = tempfile.mkdtemp(prefix="ashlar-pool-", dir=os.getcwd())
         # A fresh name per call, since workers cache contexts by path.
         self._n_contexts += 1
         ctx_path = os.path.join(self.tmpdir, f"context-{self._n_contexts}.pkl")

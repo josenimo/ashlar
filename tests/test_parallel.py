@@ -156,3 +156,17 @@ def test_workers_exit_when_parent_dies(tmp_path):
     for p in survivors:
         os.kill(p, signal.SIGKILL)  # our own leftover workers only
     assert not survivors
+
+
+def test_unwritable_cwd_names_directory(tmp_path, monkeypatch):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o555)
+    monkeypatch.chdir(ro)
+    try:
+        with TilePool(2) as pool:
+            with pytest.raises(PermissionError, match="run from a writable directory") as exc:
+                pool.imap(identity, None, range(2))
+        assert str(ro) in str(exc.value)
+    finally:
+        ro.chmod(0o755)
