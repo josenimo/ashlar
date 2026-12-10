@@ -309,7 +309,9 @@ def process_single(
             mosaic_args_final['ffp_path'] = ffp_paths[0]
         if dfp_paths:
             mosaic_args_final['dfp_path'] = dfp_paths[0]
-        mosaics.append(reg.Mosaic(edge_aligner, mshape, **mosaic_args_final))
+        mosaics.append(
+            reg.Mosaic(edge_aligner, mshape, pool=pool, **mosaic_args_final)
+        )
 
         for cycle, filepath in enumerate(filepaths[1:], 1):
             if not quiet:
@@ -326,7 +328,9 @@ def process_single(
                 mosaic_args_final['ffp_path'] = ffp_paths[cycle]
             if dfp_paths:
                 mosaic_args_final['dfp_path'] = dfp_paths[cycle]
-            mosaics.append(reg.Mosaic(layer_aligner, mshape, **mosaic_args_final))
+            mosaics.append(
+                reg.Mosaic(layer_aligner, mshape, pool=pool, **mosaic_args_final)
+            )
 
         # Write QC before the (slow) mosaic so it survives a failed write.
         aligners = [m.aligner for m in mosaics]

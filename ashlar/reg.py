@@ -1167,6 +1167,16 @@ def _la_register(aligner, i):
     return aligner.register(i)
 
 
+def _mosaic_tile(mosaic, item):
+    channel, si = item
+    img = mosaic.aligner.reader.read(c=channel, series=si)
+    img = mosaic.correct_illumination(img, channel)
+    angle = getattr(mosaic.aligner, "cycle_angle", 0)
+    return utils.prepare_tile(
+        img, mosaic.aligner.positions[si], angle, mosaic.shape, mosaic.dtype
+    )
+
+
 class Intersection(object):
 
     def __init__(self, corners1, corners2, min_size=0):
@@ -1196,9 +1206,10 @@ class Mosaic(object):
     def __init__(
         self, aligner, shape, channels=None, ffp_path=None, dfp_path=None,
         flip_mosaic_x=False, flip_mosaic_y=False, barrel_correction=None,
-        pastefunc = utils.pastefunc_blend, verbose=False
+        pastefunc = utils.pastefunc_blend, verbose=False, pool=None
     ):
         self.aligner = aligner
+        self.pool = pool if pool is not None else TilePool(1)
         self.shape = tuple(shape)
         self.channels = self._sanitize_channels(channels)
         self.flip_mosaic_x = flip_mosaic_x
@@ -1302,14 +1313,15 @@ class Mosaic(object):
                     f"out array shape {out.shape} does not match Mosaic"
                     f" shape {self.shape}"
                 )
-        angle = getattr(self.aligner, "cycle_angle", 0)
-        for si, position in enumerate(self.aligner.positions):
+        items = ((channel, si) for si in range(num_tiles))
+        tiles = self.pool.imap(_mosaic_tile, self, items)
+        # Workers prepare tiles; blending depends on what is already pasted, so it stays in order here.
+        for si, tile in enumerate(tiles):
             if self.verbose:
                 sys.stdout.write(f"\r        merging tile {si + 1}/{num_tiles}")
                 sys.stdout.flush()
-            img = self.aligner.reader.read(c=channel, series=si)
-            img = self.correct_illumination(img, channel)
-            utils.paste(out, img, position, angle, func=self.pastefunc)
+            if tile is not None:
+                utils.paste_prepared(out, tile, func=self.pastefunc)
         # Memory-conserving axis flips.
         if self.flip_mosaic_x:
             for i in range(len(out)):
