@@ -1346,7 +1346,11 @@ class PyramidWriter:
             for ci, channel in enumerate(mosaic.channels):
                 if self.verbose:
                     print(f"    Channel {channel}:")
+                t0 = time.perf_counter()
                 img = mosaic.assemble_channel(channel)
+                if self.verbose:
+                    dt = time.perf_counter() - t0
+                    print(f"    Channel {channel}: assembled in {dt:.1f} s")
                 for y in range(0, h, th):
                     for x in range(0, w, tw):
                         # Returning a copy makes the array contiguous, avoiding
@@ -1394,6 +1398,7 @@ class PyramidWriter:
             },
         }
         with tifffile.TiffWriter(self.path, ome=True, bigtiff=True) as tiff:
+            t0 = time.perf_counter()
             tiff.write(
                 data=self.base_tiles(),
                 metadata=metadata,
@@ -1410,12 +1415,15 @@ class PyramidWriter:
                 predictor=True,
             )
             if self.verbose:
+                dt = time.perf_counter() - t0
+                print(f"Base level written in {dt:.1f} s")
                 print("Generating pyramid")
             for level, (shape, tile_shape) in enumerate(
                 zip(self.level_full_shapes[1:], self.tile_shapes[1:]), 1
             ):
                 if self.verbose:
                     print(f"    Level {level} ({shape[2]} x {shape[1]})")
+                t0 = time.perf_counter()
                 tiff.write(
                     data=self.subres_tiles(level),
                     shape=shape,
@@ -1426,7 +1434,12 @@ class PyramidWriter:
                     predictor=True,
                 )
                 if self.verbose:
+                    dt = time.perf_counter() - t0
                     print()
+                    print(
+                        f"    Level {level} ({shape[2]} x {shape[1]})"
+                        f" written in {dt:.1f} s"
+                    )
 
 
 class TiffListWriter:
