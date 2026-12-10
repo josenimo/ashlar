@@ -18,6 +18,7 @@ from synthetic import (
     die_on_two,
     fail_on_three,
     identity,
+    kill_self_on_two,
     sleep_unless_zero,
     square_plus,
 )
@@ -70,7 +71,7 @@ def test_error_names_item(tmp_path, monkeypatch, capsys, jobs):
     with TilePool(jobs) as pool:
         with pytest.raises(ValueError, match="bad item 3"):
             list(pool.imap(fail_on_three, None, range(10)))
-    assert "ashlar: parallel task failed on item 3" in capsys.readouterr().err
+    assert "ashlar: parallel task fail_on_three failed on item 3" in capsys.readouterr().err
 
 
 def test_worker_death_raises(tmp_path, monkeypatch):
@@ -80,6 +81,16 @@ def test_worker_death_raises(tmp_path, monkeypatch):
         with pytest.raises(concurrent.futures.process.BrokenProcessPool):
             list(pool.imap(die_on_two, None, range(10)))
     assert time.monotonic() - start < 60
+
+
+def test_worker_killed_exits_128_plus_signal(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    with TilePool(2) as pool:
+        with pytest.raises(SystemExit) as exc:
+            list(pool.imap(kill_self_on_two, None, range(10)))
+    # 137 is in the pipeline's retry range (130-145); 1 is not.
+    assert exc.value.code == 128 + signal.SIGKILL
+    assert "ashlar: parallel worker exit codes:" in capsys.readouterr().err
 
 
 def test_exit_terminates_workers_and_cleans(tmp_path, monkeypatch):

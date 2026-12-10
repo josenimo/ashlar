@@ -9,9 +9,11 @@ import multiprocessing
 import os
 import pickle
 import shutil
+import signal
 import sys
 import tempfile
 import threading
+import time
 
 # Worker side: the last unpickled context only; each imap call uses a new path.
 _contexts = collections.OrderedDict()
@@ -48,8 +50,15 @@ def _init_worker():
     threadpoolctl.threadpool_limits(1)  # libraries already loaded
 
 
-def _report_failure(item):
-    print(f"ashlar: parallel task failed on item {item!r}", file=sys.stderr)
+def _report_failure(fn, item):
+    print(f"ashlar: parallel task {fn.__name__} failed on item {item!r}", file=sys.stderr)
+
+
+def _signal_exit_code(exitcodes):
+    """128 + signal of a worker killed by a signal (137 for SIGKILL), else None."""
+    # The executor sends SIGTERM to the survivors itself, so SIGTERM is not a cause.
+    signals = [-c for c in exitcodes if c is not None and c < 0 and -c != signal.SIGTERM]
+    return 128 + signals[0] if signals else None
 
 
 class TilePool:
@@ -99,7 +108,7 @@ class TilePool:
             try:
                 result = fn(context, item)
             except Exception:
-                _report_failure(item)
+                _report_failure(fn, item)
                 raise
             yield result
 
@@ -123,9 +132,15 @@ class TilePool:
                         f" item {item!r} was pending",
                         file=sys.stderr,
                     )
+                    exitcodes = self._exitcodes()
+                    print(f"ashlar: parallel worker exit codes: {exitcodes}", file=sys.stderr)
+                    code = _signal_exit_code(exitcodes)
+                    # Exit 128 + signal, as a shell would, so the pipeline retries OOM kills.
+                    if code is not None:
+                        raise SystemExit(code)
                     raise
                 except Exception:
-                    _report_failure(item)
+                    _report_failure(fn, item)
                     raise
                 for next_item in itertools.islice(items, 1):
                     submit(next_item)
@@ -140,6 +155,14 @@ class TilePool:
         if self._executor is None or not self._executor._processes:
             return []
         return list(self._executor._processes.values())
+
+    def _exitcodes(self, timeout=5):
+        # A dead worker's pipe closes a moment before it can be reaped; the executor stops the rest.
+        deadline = time.monotonic() + timeout
+        workers = self._workers()
+        for w in workers:
+            w.join(max(0, deadline - time.monotonic()))
+        return [w.exitcode for w in workers]
 
     def close(self):
         """Cancel pending work, stop the workers and delete the temp dir."""

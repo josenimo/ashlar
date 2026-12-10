@@ -4,6 +4,7 @@ Module-level and picklable so spawned worker processes can import it.
 """
 
 import os
+import signal
 import time
 
 import numpy as np
@@ -159,3 +160,9 @@ def blas_threads(ctx, item):
     import threadpoolctl
     import numpy, scipy.linalg  # noqa: F401  (loaded after the worker initializer)
     return {i["num_threads"] for i in threadpoolctl.threadpool_info()}
+
+
+def kill_self_on_two(ctx, item):
+    if item == 2:
+        os.kill(os.getpid(), signal.SIGKILL)  # as the OOM killer would
+    return item
