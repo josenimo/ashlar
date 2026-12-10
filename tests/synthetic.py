@@ -3,6 +3,9 @@
 Module-level and picklable so spawned worker processes can import it.
 """
 
+import os
+import time
+
 import numpy as np
 import scipy.ndimage
 
@@ -96,3 +99,46 @@ def make_aligners():
         la.run()
         las.append(la)
     return [ea, *las]
+
+
+# Helpers for tests/test_parallel.py; module-level so spawned workers can import them.
+
+def square_plus(ctx, item):
+    return item * item + ctx
+
+
+class PidRecorder:
+    """Appends the PID to a file each time it is unpickled."""
+
+    def __init__(self, path):
+        self.path = str(path)
+
+    def __getstate__(self):
+        return {"path": self.path}
+
+    def __setstate__(self, state):
+        self.path = state["path"]
+        with open(self.path, "a") as f:
+            f.write(f"{os.getpid()}\n")
+
+
+def identity(ctx, item):
+    return item
+
+
+def fail_on_three(ctx, item):
+    if item == 3:
+        raise ValueError(f"bad item {item}")
+    return item
+
+
+def die_on_two(ctx, item):
+    if item == 2:
+        os._exit(1)
+    return item
+
+
+def sleep_unless_zero(ctx, item):
+    if item:
+        time.sleep(60)
+    return item
