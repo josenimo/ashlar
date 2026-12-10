@@ -153,3 +153,9 @@ class CountingReader(reg.Reader):
     def read(self, series, c):
         self.reads += 1
         return np.full((2, 2), series, dtype=np.uint16)
+
+
+def blas_threads(ctx, item):
+    import threadpoolctl
+    import numpy, scipy.linalg  # noqa: F401  (loaded after the worker initializer)
+    return {i["num_threads"] for i in threadpoolctl.threadpool_info()}

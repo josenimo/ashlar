@@ -9,6 +9,7 @@ import pytest
 
 from ashlar.parallel import TilePool
 from synthetic import (
+    blas_threads,
     PidRecorder,
     die_on_two,
     fail_on_three,
@@ -86,3 +87,9 @@ def test_exit_terminates_workers_and_cleans(tmp_path, monkeypatch):
 
 def test_pool_pickles_as_serial():
     assert pickle.loads(pickle.dumps(TilePool(4))).jobs == 1
+
+
+def test_workers_use_one_blas_thread(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with TilePool(2) as pool:
+        assert all(t == {1} for t in pool.imap(blas_threads, None, range(4)))

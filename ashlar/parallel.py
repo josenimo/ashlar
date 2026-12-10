@@ -32,6 +32,14 @@ def _run(ctx_path, fn, item):
     return fn(_load_context(ctx_path), item)
 
 
+def _init_worker():
+    # One BLAS thread per worker: N workers x all-core BLAS pools spin (80x slower).
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[var] = "1"  # libraries loaded later
+    import threadpoolctl
+    threadpoolctl.threadpool_limits(1)  # libraries already loaded
+
+
 def _report_failure(item):
     print(f"ashlar: parallel task failed on item {item!r}", file=sys.stderr)
 
@@ -67,7 +75,8 @@ class TilePool:
         if self._executor is None:
             # A JVM does not survive fork, so workers must be spawned.
             self._executor = concurrent.futures.ProcessPoolExecutor(
-                self.jobs, mp_context=multiprocessing.get_context("spawn")
+                self.jobs, mp_context=multiprocessing.get_context("spawn"),
+                initializer=_init_worker,
             )
             self.tmpdir = tempfile.mkdtemp(prefix="ashlar-pool-", dir=os.getcwd())
         # A fresh name per call, since workers cache contexts by path.
