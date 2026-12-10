@@ -71,7 +71,8 @@ def _tile(dtype):
 @pytest.mark.parametrize("dtype", ["uint16", "float"])
 @pytest.mark.parametrize("func", [None, utils.pastefunc_blend, np.maximum])
 @pytest.mark.parametrize(
-    "pos", [(10, 10), (10.4, 7.6), (-5.3, 3.2), (290.5, 10), (400, 400)]
+    "pos",
+    [(10, 10), (10.4, 7.6), (-5.3, 3.2), (290.5, 10), (299.5, 10), (400, 400)],
 )
 @pytest.mark.parametrize("angle", [0, 0.8])
 def test_paste_equals_prepare_then_paste_prepared(angle, pos, func, dtype):
