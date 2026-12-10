@@ -1462,6 +1462,8 @@ class PyramidWriter:
                 "PhysicalSizeY": pixel_size, "PhysicalSizeYUnit": "\u00b5m"
             },
         }
+        # tifffile's default thread count is the node's CPUs, not the task's.
+        maxworkers = self.ref_mosaic.pool.jobs
         with tifffile.TiffWriter(self.path, ome=True, bigtiff=True) as tiff:
             t0 = time.perf_counter()
             tiff.write(
@@ -1478,10 +1480,11 @@ class PyramidWriter:
                 photometric="minisblack",
                 compression="adobe_deflate",
                 predictor=True,
+                maxworkers=maxworkers,
             )
             if self.verbose:
                 dt = time.perf_counter() - t0
-                print(f"Base level written in {dt:.1f} s")
+                print(f"Base level (assembly + write) in {dt:.1f} s")
                 print("Generating pyramid")
             for level, (shape, tile_shape) in enumerate(
                 zip(self.level_full_shapes[1:], self.tile_shapes[1:]), 1
@@ -1497,6 +1500,7 @@ class PyramidWriter:
                     tile=tile_shape,
                     compression="adobe_deflate",
                     predictor=True,
+                    maxworkers=maxworkers,
                 )
                 if self.verbose:
                     dt = time.perf_counter() - t0
