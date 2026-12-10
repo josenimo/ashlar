@@ -6,7 +6,8 @@ r is Pearson r over pixels non-zero in both images; r_blur is the same after a
 sigma = 1 px Gaussian blur of each image. With --tiles it also compares the
 tile positions (cycle, tile, y, x, angle) of two QC tiles.csv files as exact
 CSV strings in row order, which is stricter than a float comparison. Exits 1
-if any r < 0.99, any r_blur < 0.999, or positions differ.
+if any r < 0.99, any r_blur < 0.999, or positions differ; with --exact, also
+if any pixel differs (max_abs_diff > 0), listing those channels.
 
 Reads block by block through zarr, never a whole plane, so memory does not
 grow with the slide (about 1.1 GB peak with 1024 px tiles).
@@ -123,6 +124,10 @@ def main(argv=None):
         "--tiles", nargs=2, metavar=("A_CSV", "B_CSV"),
         help="QC tiles.csv of A and B; their tile positions must be identical",
     )
+    parser.add_argument(
+        "--exact", action="store_true",
+        help="Also fail if any pixel differs (max_abs_diff > 0)",
+    )
     args = parser.parse_args(argv)
 
     with tifffile.TiffFile(args.a) as tif_a, tifffile.TiffFile(args.b) as tif_b:
@@ -132,12 +137,18 @@ def main(argv=None):
             print(f"shape_mismatch\t{a.shape}\t{b.shape}")
             return 1
         ok = True
+        inexact = []
         print("channel\tr\tr_blur\tmax_abs_diff")
         for c in range(1 if a.ndim == 2 else a.shape[0]):
             r, r_blur, max_diff = compare_channel(a, b, c)
             print(f"{c}\t{r:.6f}\t{r_blur:.6f}\t{max_diff:g}", flush=True)
             # "not >=" also fails on nan.
             ok &= r >= R_MIN and r_blur >= R_BLUR_MIN
+            if max_diff > 0:
+                inexact.append(c)
+    if args.exact:
+        print(f"exact_mismatch\t{','.join(map(str, inexact)) or 'none'}")
+        ok &= not inexact
     if args.tiles:
         same = read_positions(args.tiles[0]) == read_positions(args.tiles[1])
         print(f"positions_identical\t{str(same).lower()}")

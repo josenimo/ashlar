@@ -84,3 +84,18 @@ def test_matches_whole_image_numpy(tmp_path):
             assert abs(r - np.corrcoef(x[mask], y[mask])[0, 1]) < 1e-9
             assert abs(r_blur - np.corrcoef(bx[mask], by[mask])[0, 1]) < 1e-9
             assert max_diff == np.abs(x - y).max()
+
+
+def test_exact_fails_on_one_grey_level(tmp_path, capsys):
+    data = make_data()
+    write_pyramid(tmp_path / "a.ome.tif", data)
+    write_pyramid(tmp_path / "b.ome.tif", data)
+    same = [str(tmp_path / "a.ome.tif"), str(tmp_path / "b.ome.tif")]
+    assert compare_mosaics.main(same + ["--exact"]) == 0
+    data[1, 300, 300] += 1
+    write_pyramid(tmp_path / "c.ome.tif", data)
+    diff = [str(tmp_path / "a.ome.tif"), str(tmp_path / "c.ome.tif")]
+    assert compare_mosaics.main(diff) == 0
+    capsys.readouterr()
+    assert compare_mosaics.main(diff + ["--exact"]) == 1
+    assert "exact_mismatch\t1" in capsys.readouterr().out.splitlines()
