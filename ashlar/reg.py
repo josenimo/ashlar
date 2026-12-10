@@ -1,4 +1,5 @@
 import sys
+import collections
 import math
 import time
 import warnings
@@ -201,6 +202,13 @@ class PlateReader(Reader):
     pass
 
 
+# Open Java readers by path, shared by unpickled copies: safe, each process reads from one thread.
+_open_readers = {}
+
+# Tiles a worker's CachingReader keeps: register_pair reads each tile once per window size.
+_WORKER_CACHE_TILES = 32
+
+
 class BioformatsMetadata(PlateMetadata):
 
     _pixel_dtypes = {
@@ -222,7 +230,13 @@ class BioformatsMetadata(PlateMetadata):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._init_metadata()
+        if self.path not in _open_readers:
+            self._init_metadata()
+            _open_readers[self.path] = (
+                self._reader, self._metadata, self._omexml_root, self.format_name
+            )
+        (self._reader, self._metadata, self._omexml_root,
+         self.format_name) = _open_readers[self.path]
 
     def _init_metadata(self):
 
@@ -448,7 +462,8 @@ class CachingReader(Reader):
     def __init__(self, reader, channel):
         self.reader = reader
         self.channel = channel
-        self._cache = {}
+        self._cache = collections.OrderedDict()
+        self._max_tiles = None
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -457,22 +472,24 @@ class CachingReader(Reader):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        # Unpickled copies (pool workers) don't cache, or each would hold every tile.
-        self._cache = None
+        # Unpickled copies (pool workers) keep recent tiles only, not every tile.
+        self._cache = collections.OrderedDict()
+        self._max_tiles = _WORKER_CACHE_TILES
 
     @property
     def metadata(self):
         return self.reader.metadata
 
     def read(self, series, c):
-        if self._cache is None:
+        if c != self.channel:
             return self.reader.read(series, c)
-        if c == self.channel and series in self._cache:
-            img = self._cache[series]
-        else:
-            img = self.reader.read(series, c)
-        if c == self.channel and series not in self._cache:
-            self._cache[series] = img
+        if series in self._cache:
+            self._cache.move_to_end(series)
+            return self._cache[series]
+        img = self.reader.read(series, c)
+        self._cache[series] = img
+        if self._max_tiles is not None and len(self._cache) > self._max_tiles:
+            self._cache.popitem(last=False)
         return img
 
 

@@ -142,3 +142,14 @@ def sleep_unless_zero(ctx, item):
     if item:
         time.sleep(60)
     return item
+
+
+class CountingReader(reg.Reader):
+    """Tiny tiles filled with their series index; counts reads."""
+
+    def __init__(self):
+        self.reads = 0
+
+    def read(self, series, c):
+        self.reads += 1
+        return np.full((2, 2), series, dtype=np.uint16)
