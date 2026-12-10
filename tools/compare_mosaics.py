@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Compare two Ashlar OME-TIFF mosaics channel by channel, for release checks.
+
+Prints one TSV row per channel: channel, r, r_blur, max_abs_diff.
+r is Pearson r over pixels non-zero in both images; r_blur is the same after a
+sigma = 1 px Gaussian blur of each image. With --tiles it also compares the
+tile positions of two QC tiles.csv files. Exits 1 if any r < 0.99, any
+r_blur < 0.999, or positions differ.
+
+Reads block by block through zarr, never a whole plane, so memory does not
+grow with the slide (under 1 GB peak with 1024 px tiles).
+"""
+
+import argparse
+import csv
+import sys
+
+import numpy as np
+import scipy.ndimage
+import tifffile
+import zarr
+
+R_MIN = 0.99
+R_BLUR_MIN = 0.999
+SIGMA = 1.0
+# gaussian_filter's default truncate=4 makes the kernel radius 4 * sigma.
+MARGIN = int(4 * SIGMA)
+# Blocks of 2 x 2 chunks: margin reads decode 4x, not 9x as per chunk; ~0.85 GB peak.
+BLOCK_CHUNKS = 2
+POSITION_COLUMNS = ["cycle", "tile", "y", "x", "angle"]
+
+
+def open_level(path, level):
+    tif = tifffile.TiffFile(path)
+    store = zarr.open(tif.series[0].aszarr(), mode="r")
+    if isinstance(store, zarr.Group):
+        store = store[str(level)]
+    elif level != 0:
+        sys.exit(f"{path} has no pyramid; --level must be 0")
+    return tif, store
+
+
+def plane(arr, c, ys, xs):
+    # Single-channel files may come back as plain YX.
+    return arr[ys, xs] if arr.ndim == 2 else arr[c, ys, xs]
+
+
+class Sums:
+    """Running float64 sums for Pearson r, so memory stays per block."""
+
+    def __init__(self):
+        self.n = self.sx = self.sy = self.sxx = self.syy = self.sxy = 0.0
+
+    def add(self, x, y):
+        x = x.astype(np.float64)
+        y = y.astype(np.float64)
+        self.n += x.size
+        self.sx += x.sum()
+        self.sy += y.sum()
+        self.sxx += np.dot(x, x)
+        self.syy += np.dot(y, y)
+        self.sxy += np.dot(x, y)
+
+    def r(self):
+        if self.n == 0:
+            return float("nan")
+        cov = self.sxy - self.sx * self.sy / self.n
+        var = (self.sxx - self.sx ** 2 / self.n) * (self.syy - self.sy ** 2 / self.n)
+        return cov / np.sqrt(var) if var > 0 else float("nan")
+
+
+def compare_channel(a, b, c):
+    """Return (r, r_blur, max_abs_diff) for channel c of zarr arrays a and b."""
+    height, width = a.shape[-2:]
+    step_y = a.chunks[-2] * BLOCK_CHUNKS
+    step_x = a.chunks[-1] * BLOCK_CHUNKS
+    raw, blurred = Sums(), Sums()
+    max_diff = 0
+    for y0 in range(0, height, step_y):
+        y1 = min(y0 + step_y, height)
+        for x0 in range(0, width, step_x):
+            x1 = min(x0 + step_x, width)
+            # Read with a margin so the blur at block edges matches a whole-image blur.
+            py0, px0 = max(y0 - MARGIN, 0), max(x0 - MARGIN, 0)
+            py1, px1 = min(y1 + MARGIN, height), min(x1 + MARGIN, width)
+            pa = plane(a, c, slice(py0, py1), slice(px0, px1))
+            pb = plane(b, c, slice(py0, py1), slice(px0, px1))
+            core = (slice(y0 - py0, y1 - py0), slice(x0 - px0, x1 - px0))
+            ca, cb = pa[core], pb[core]
+            # max - min avoids unsigned wrap-around without an upcast copy.
+            max_diff = max(max_diff, float((np.maximum(ca, cb) - np.minimum(ca, cb)).max()))
+            mask = (ca != 0) & (cb != 0)
+            raw.add(ca[mask], cb[mask])
+            # float32 halves block memory; the sums are still float64.
+            ba = scipy.ndimage.gaussian_filter(pa.astype(np.float32), SIGMA, mode="nearest")
+            bb = scipy.ndimage.gaussian_filter(pb.astype(np.float32), SIGMA, mode="nearest")
+            blurred.add(ba[core][mask], bb[core][mask])
+    r, r_blur = raw.r(), blurred.r()
+    # Constant channels have no variance; call them identical only if no pixel differs.
+    if max_diff == 0:
+        r = r_blur = 1.0
+    return r, r_blur, max_diff
+
+
+def read_positions(path):
+    with open(path, newline="") as f:
+        return [[row[k] for k in POSITION_COLUMNS] for row in csv.DictReader(f)]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("a", help="Reference OME-TIFF")
+    parser.add_argument("b", help="OME-TIFF to check")
+    parser.add_argument("--level", type=int, default=0, help="Pyramid level (default: 0)")
+    parser.add_argument(
+        "--tiles", nargs=2, metavar=("A_CSV", "B_CSV"),
+        help="QC tiles.csv of A and B; their tile positions must be identical",
+    )
+    args = parser.parse_args(argv)
+
+    tif_a, a = open_level(args.a, args.level)
+    tif_b, b = open_level(args.b, args.level)
+    if a.shape != b.shape:
+        print(f"shape_mismatch\t{a.shape}\t{b.shape}")
+        return 1
+    ok = True
+    print("channel\tr\tr_blur\tmax_abs_diff")
+    for c in range(1 if a.ndim == 2 else a.shape[0]):
+        r, r_blur, max_diff = compare_channel(a, b, c)
+        print(f"{c}\t{r:.6f}\t{r_blur:.6f}\t{max_diff:g}", flush=True)
+        # "not >=" also fails on nan.
+        ok &= r >= R_MIN and r_blur >= R_BLUR_MIN
+    tif_a.close()
+    tif_b.close()
+    if args.tiles:
+        same = read_positions(args.tiles[0]) == read_positions(args.tiles[1])
+        print(f"positions_identical\t{str(same).lower()}")
+        ok &= same
+    else:
+        print("positions_identical\tskipped (no --tiles)")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
