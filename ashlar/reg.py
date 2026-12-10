@@ -1304,10 +1304,8 @@ class Mosaic(object):
         else:
             num_channels = self.aligner.metadata.num_channels
             img_size = tuple(self.aligner.metadata.size)
-            dfp = self._load_single_profile(dfp_path, num_channels, img_size, 'dark')
-            ffp = self._load_single_profile(ffp_path, num_channels, img_size, 'flat')
-            # float32 like the tiles they correct: half the memory, ample for uint16 data.
-            self.dfp, self.ffp = dfp.astype(np.float32), ffp.astype(np.float32)
+            self.dfp = self._load_single_profile(dfp_path, num_channels, img_size, 'dark')
+            self.ffp = self._load_single_profile(ffp_path, num_channels, img_size, 'flat')
 
             # FIXME This assumes integer dtypes. Do we need to support floats?
             self.dfp /= np.iinfo(self.dtype).max
@@ -1345,7 +1343,7 @@ class Mosaic(object):
 
     def correct_illumination(self, img, channel):
         if self.do_correction:
-            img = skimage.util.img_as_float32(img, force_copy=True)
+            img = skimage.util.img_as_float(img, force_copy=True)
             img -= self.dfp[channel, ...]
             img /= self.ffp[channel, ...]
             img.clip(0, 1, out=img)

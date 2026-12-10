@@ -5,7 +5,6 @@ import warnings
 import skimage
 import skimage.restoration.uft
 import scipy.ndimage
-import scipy.special
 import numpy as np
 from . import transform
 
@@ -201,13 +200,12 @@ def prepare_tile(img, pos, angle, target_shape, target_dtype):
     if np.any(pos >= target_shape[:2]) or np.any(pos + img.shape[:2] < 0):
         return None
     if angle != 0:
-        shape_diff = np.subtract(_rotated_shape(img.shape[:2], angle), img.shape[:2])
+        orig_shape = img.shape
+        img = scipy.ndimage.rotate(img, angle)
+        shape_diff = np.subtract(img.shape, orig_shape)[:2]
         pos -= shape_diff / 2
     pos_f, pos_i = np.modf(pos)
     yi, xi = pos_i.astype('i8')
-    # Skip the expensive resampling if there is no rotation or sub-pixel shift.
-    if angle != 0 or pos_f.any():
-        img = _transform_tile(img, angle, pos_f)
     # Clip img to the edges of the mosaic.
     if yi < 0:
         img = img[-yi:]
@@ -217,7 +215,13 @@ def prepare_tile(img, pos, angle, target_shape, target_dtype):
         xi = 0
     # Same crop as slicing target[yi:yi+h, xi:xi+w], without the target array.
     img = img[:max(0, target_shape[0] - yi), :max(0, target_shape[1] - xi)]
+    # Skip expensive sub-pixel shift if fractional position is zero.
     if pos_f.any():
+        if img.ndim == 2:
+            img = scipy.ndimage.shift(img, pos_f)
+        else:
+            for c in range(img.shape[2]):
+                img[...,c] = scipy.ndimage.shift(img[...,c], pos_f)
         # For any axis where there is a non-zero subpixel shift, crop out the
         # last row or column of pixels on the "losing" side. These pixels will
         # be darker than normal and will introduce artifacts in most blending
@@ -236,45 +240,6 @@ def prepare_tile(img, pos, angle, target_shape, target_dtype):
         np.clip(img, 0, 1, img)
     img = dtype_convert(img, target_dtype)
     return PreparedTile(img, int(yi), int(xi))
-
-
-def _rotation_matrix(angle):
-    # Same matrix (and exact cos/sin in degrees) as scipy.ndimage.rotate.
-    c, s = scipy.special.cosdg(angle), scipy.special.sindg(angle)
-    return np.array([[c, s], [-s, c]])
-
-
-def _rotated_shape(shape, angle):
-    """Output shape of scipy.ndimage.rotate(reshape=True)."""
-    iy, ix = shape
-    bounds = _rotation_matrix(angle) @ [[0, 0, iy, iy], [0, ix, 0, ix]]
-    return (np.ptp(bounds, axis=1) + 0.5).astype(int)
-
-
-def _transform_tile(img, angle, frac):
-    """ndimage.rotate(img, angle) then ndimage.shift(frac), as one float32 resampling."""
-    img = skimage.util.img_as_float32(img)
-    frac = np.asarray(frac, float)
-    out_shape = tuple(_rotated_shape(img.shape[:2], angle))
-    out = np.empty(out_shape + img.shape[2:], np.float32)
-    if angle == 0:
-        # A pure shift: keep ndimage.shift, so unrotated tiles resample as before.
-        transform = functools.partial(scipy.ndimage.shift, shift=frac)
-    else:
-        matrix = _rotation_matrix(angle)
-        # Shifting the rotation by frac samples it at o - frac, hence the extra -matrix @ frac.
-        in_center = (np.array(img.shape[:2]) - 1) / 2
-        offset = in_center - matrix @ ((np.array(out_shape) - 1) / 2) - matrix @ frac
-        transform = functools.partial(
-            scipy.ndimage.affine_transform, matrix=matrix, offset=offset,
-            output_shape=out_shape,
-        )
-    if img.ndim == 2:
-        transform(img, output=out, order=3)
-    else:
-        for c in range(img.shape[2]):
-            transform(img[..., c], output=out[..., c], order=3)
-    return out
 
 
 def paste_prepared(target, tile, func=None):
