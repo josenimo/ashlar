@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from ashlar import parallel
 from ashlar.parallel import TilePool
 from synthetic import (
     blas_threads,
@@ -33,6 +34,15 @@ def test_context_unpickled_once_per_worker(tmp_path, monkeypatch):
     with TilePool(2) as pool:
         assert list(pool.imap(identity, PidRecorder(log), range(100))) == list(range(100))
     assert len(log.read_text().split()) <= 2
+
+
+def test_worker_keeps_one_context(tmp_path, monkeypatch):
+    monkeypatch.setattr(parallel, "_contexts", type(parallel._contexts)())
+    for i in range(3):
+        path = tmp_path / f"context-{i}.pkl"
+        path.write_bytes(pickle.dumps(i))
+        assert parallel._load_context(str(path)) == i
+    assert list(parallel._contexts) == [str(path)]
 
 
 def test_bounded_in_flight(tmp_path, monkeypatch):

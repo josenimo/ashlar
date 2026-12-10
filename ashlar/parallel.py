@@ -12,9 +12,9 @@ import shutil
 import sys
 import tempfile
 
-# Worker side: unpickled contexts by file path, most recent last.
+# Worker side: the last unpickled context only; each imap call uses a new path.
 _contexts = collections.OrderedDict()
-_CONTEXT_CACHE_SIZE = 4
+_CONTEXT_CACHE_SIZE = 1
 
 
 def _load_context(path):
