@@ -2,6 +2,11 @@ __pycache__
 **/__pycache__
 *.egg-info
 outdir/
+# Local venv (macOS arm64), review notes and test caches stay out of the image
+.venv/
+.superpowers/
+.pytest_cache/
+**/.pytest_cache/
 # Saved images (docker save) and Finder metadata
 *.tar
 **/.DS_Store
