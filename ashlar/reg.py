@@ -5,6 +5,7 @@ import time
 import warnings
 import xml.etree.ElementTree
 import pathlib
+import uuid
 import jnius_config
 import numpy as np
 import scipy.ndimage
@@ -1351,10 +1352,16 @@ class Mosaic(object):
         return img
 
 
+def fixed_uuid(filename: str) -> str:
+    "OME UUID derived from the output base name, for reproducible files."
+    return "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, filename))
+
+
 class PyramidWriter:
 
     def __init__(
-        self, mosaics, path, scale=2, tile_size=1024, peak_size=1024, verbose=False
+        self, mosaics, path, scale=2, tile_size=1024, peak_size=1024,
+        verbose=False, uuid=None,
     ):
         if any(m.shape != mosaics[0].shape for m in mosaics[1:]):
             raise ValueError("mosaics must all have the same shape")
@@ -1366,6 +1373,7 @@ class PyramidWriter:
         self.tile_size = tile_size
         self.peak_size = peak_size
         self.verbose = verbose
+        self.uuid = uuid
 
     @property
     def ref_mosaic(self):
@@ -1471,6 +1479,8 @@ class PyramidWriter:
                 "PhysicalSizeY": pixel_size, "PhysicalSizeYUnit": "\u00b5m"
             },
         }
+        if self.uuid is not None:
+            metadata["UUID"] = self.uuid
         # tifffile's default thread count is the node's CPUs, not the task's.
         maxworkers = self.ref_mosaic.pool.jobs
         with tifffile.TiffWriter(self.path, ome=True, bigtiff=True) as tiff:

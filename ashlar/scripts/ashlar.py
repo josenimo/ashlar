@@ -121,6 +121,12 @@ def main(argv=sys.argv):
               ' otherwise runs serially.'),
     )
     parser.add_argument(
+        '--fixed-uuid', default=False, action='store_true',
+        help=('Derive the OME UUID from the output file name instead of'
+              ' randomly, so identical inputs give identical files.'
+              ' Pyramidal OME-TIFF output only.'),
+    )
+    parser.add_argument(
         "--report", metavar="FILE", type=str_file_pdf,
         help=("Generate quality control report in FILE in PDF format. FILE"
               " must end in .pdf (default: no report)"),
@@ -257,7 +263,7 @@ def main(argv=sys.argv):
                 args.flip_y, ffp_paths, dfp_paths, args.barrel_correction,
                 aligner_args, mosaic_args, args.pyramid, args.quiet,
                 report_path=args.report, qc_path=args.qc_output,
-                qc_args=qc_args, jobs=args.jobs,
+                qc_args=qc_args, jobs=args.jobs, fixed_uuid=args.fixed_uuid,
             )
         else:
             mosaic_path_format = str(output_path / args.filename_format)
@@ -266,6 +272,7 @@ def main(argv=sys.argv):
                 ffp_paths, dfp_paths, args.barrel_correction, aligner_args,
                 mosaic_args, args.pyramid, args.report, args.quiet,
                 qc_path=args.qc_output, qc_args=qc_args, jobs=args.jobs,
+                fixed_uuid=args.fixed_uuid,
             )
     except ProcessingError as e:
         print_error(str(e))
@@ -275,13 +282,17 @@ def main(argv=sys.argv):
 def process_single(
     filepaths, output_path_format, flip_x, flip_y, ffp_paths, dfp_paths,
     barrel_correction, aligner_args, mosaic_args, pyramid, report_path, quiet,
-    plate_well=None, qc_path=None, qc_args=None, jobs=1
+    plate_well=None, qc_path=None, qc_args=None, jobs=1, fixed_uuid=False
 ):
 
     mosaic_args = mosaic_args.copy()
     writer_args = {}
     if pyramid:
         writer_args["tile_size"] = mosaic_args.pop("tile_size", None)
+        if fixed_uuid:
+            # Base name only, so the UUID does not depend on the work directory.
+            name = pathlib.Path(output_path_format).name
+            writer_args["uuid"] = reg.fixed_uuid(name)
     mosaics = []
     if barrel_correction:
         mosaic_args["barrel_correction"] = barrel_correction
@@ -380,7 +391,7 @@ def process_single(
 def process_plates(
     filepaths, output_path, filename_format, flip_x, flip_y, ffp_paths,
     dfp_paths, barrel_correction, aligner_args, mosaic_args, pyramid, quiet,
-    report_path=None, qc_path=None, qc_args=None, jobs=1
+    report_path=None, qc_path=None, qc_args=None, jobs=1, fixed_uuid=False
 ):
 
     temp_reader = build_reader(filepaths[0])
@@ -416,7 +427,7 @@ def process_plates(
                     ffp_paths, dfp_paths, barrel_correction, aligner_args,
                     mosaic_args, pyramid, well_report, quiet,
                     plate_well=(p, w), qc_path=well_qc, qc_args=qc_args,
-                    jobs=jobs,
+                    jobs=jobs, fixed_uuid=fixed_uuid,
                 )
             else:
                 print("Skipping -- No images found.")
