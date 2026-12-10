@@ -11,6 +11,7 @@ import pickle
 import shutil
 import sys
 import tempfile
+import threading
 
 # Worker side: the last unpickled context only; each imap call uses a new path.
 _contexts = collections.OrderedDict()
@@ -32,7 +33,14 @@ def _run(ctx_path, fn, item):
     return fn(_load_context(ctx_path), item)
 
 
+def _exit_with_parent():
+    multiprocessing.parent_process().join()
+    os._exit(1)
+
+
 def _init_worker():
+    # An OOM-killed parent leaves workers blocked forever, holding stdout open for `| tee`.
+    threading.Thread(target=_exit_with_parent, daemon=True).start()
     # One BLAS thread per worker; N workers x all-core BLAS pools are oversubscribed.
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[var] = "1"  # libraries loaded later

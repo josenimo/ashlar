@@ -3,6 +3,9 @@
 import concurrent.futures.process
 import os
 import pickle
+import signal
+import subprocess
+import sys
 import time
 
 import pytest
@@ -103,3 +106,42 @@ def test_workers_use_one_blas_thread(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     with TilePool(2) as pool:
         assert all(t == {1} for t in pool.imap(blas_threads, None, range(4)))
+
+
+ORPHAN_PARENT = """
+import os, sys
+sys.path.insert(0, {tests!r})
+from ashlar.parallel import TilePool
+from synthetic import identity
+pool = TilePool(2)
+list(pool.imap(identity, None, range(8)))
+with open("pids.txt", "w") as f:
+    f.write(" ".join(str(w.pid) for w in pool._workers()))
+os._exit(1)  # as after an OOM kill: no finally, no atexit
+"""
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_workers_exit_when_parent_dies(tmp_path):
+    tests = os.path.dirname(os.path.abspath(__file__))
+    code = ORPHAN_PARENT.format(tests=tests)
+    # Output to a file: orphans holding a pipe would block here, as they block `| tee`.
+    with open(tmp_path / "out.txt", "w") as out:
+        subprocess.run([sys.executable, "-c", code], cwd=tmp_path, stdout=out,
+                       stderr=subprocess.STDOUT, timeout=60)
+    pids = [int(p) for p in (tmp_path / "pids.txt").read_text().split()]
+    assert len(pids) == 2
+    deadline = time.monotonic() + 10
+    while any(map(_alive, pids)) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    survivors = [p for p in pids if _alive(p)]
+    for p in survivors:
+        os.kill(p, signal.SIGKILL)  # our own leftover workers only
+    assert not survivors
