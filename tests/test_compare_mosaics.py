@@ -4,6 +4,7 @@ import pathlib
 import sys
 
 import numpy as np
+import scipy.ndimage
 import tifffile
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "tools"))
@@ -52,3 +53,34 @@ def test_shifted_channel_fails(tmp_path, capsys):
     assert out[1].split("\t")[1:] == ["1.000000", "1.000000", "0"]
     assert float(out[2].split("\t")[1]) < 0.99
     assert out[-1] == "positions_identical\ttrue"
+
+
+def test_matches_whole_image_numpy(tmp_path):
+    # Smooth field, zero regions in both, 48-px tiles that divide neither 333 nor 517.
+    rng = np.random.default_rng(1)
+    field = scipy.ndimage.gaussian_filter(rng.normal(size=(2, 333, 517)), (0, 4, 4))
+    a = 1000 + (field - field.min()) / np.ptp(field) * 30000
+    # Pixel noise makes a too-small margin visible at block edges.
+    a = (a + rng.normal(0, 1000, a.shape)).clip(1, 65535).astype(np.uint16)
+    b = scipy.ndimage.shift(a.astype(float), (0, 0.3, -0.4), mode="nearest")
+    b = np.clip(b + rng.normal(0, 50, b.shape), 1, 65535).round().astype(np.uint16)
+    a[:, :40, :100] = 0
+    b[:, 20:90, 450:] = 0
+    b[:, 200:, :30] = 0
+    for path, data in (("a.ome.tif", a), ("b.ome.tif", b)):
+        with tifffile.TiffWriter(tmp_path / path, ome=True) as tif:
+            tif.write(data, tile=(48, 48), metadata={"axes": "CYX"})
+    with tifffile.TiffFile(tmp_path / "a.ome.tif") as ta, \
+            tifffile.TiffFile(tmp_path / "b.ome.tif") as tb:
+        za = compare_mosaics.open_level(ta, 0)
+        zb = compare_mosaics.open_level(tb, 0)
+        for c in range(2):
+            r, r_blur, max_diff = compare_mosaics.compare_channel(za, zb, c)
+            x, y = a[c].astype(float), b[c].astype(float)
+            mask = (x != 0) & (y != 0)
+            bx = scipy.ndimage.gaussian_filter(x, 1, mode="nearest")
+            by = scipy.ndimage.gaussian_filter(y, 1, mode="nearest")
+            assert 0.9 < r < 0.99999
+            assert abs(r - np.corrcoef(x[mask], y[mask])[0, 1]) < 1e-9
+            assert abs(r_blur - np.corrcoef(bx[mask], by[mask])[0, 1]) < 1e-9
+            assert max_diff == np.abs(x - y).max()

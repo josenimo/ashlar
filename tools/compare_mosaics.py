@@ -4,11 +4,12 @@
 Prints one TSV row per channel: channel, r, r_blur, max_abs_diff.
 r is Pearson r over pixels non-zero in both images; r_blur is the same after a
 sigma = 1 px Gaussian blur of each image. With --tiles it also compares the
-tile positions of two QC tiles.csv files. Exits 1 if any r < 0.99, any
-r_blur < 0.999, or positions differ.
+tile positions (cycle, tile, y, x, angle) of two QC tiles.csv files as exact
+CSV strings in row order, which is stricter than a float comparison. Exits 1
+if any r < 0.99, any r_blur < 0.999, or positions differ.
 
 Reads block by block through zarr, never a whole plane, so memory does not
-grow with the slide (under 1 GB peak with 1024 px tiles).
+grow with the slide (about 1.1 GB peak with 1024 px tiles).
 """
 
 import argparse
@@ -23,21 +24,22 @@ import zarr
 R_MIN = 0.99
 R_BLUR_MIN = 0.999
 SIGMA = 1.0
-# gaussian_filter's default truncate=4 makes the kernel radius 4 * sigma.
-MARGIN = int(4 * SIGMA)
-# Blocks of 2 x 2 chunks: margin reads decode 4x, not 9x as per chunk; ~0.85 GB peak.
+TRUNCATE = 4.0
+# The kernel radius as scipy's gaussian_filter computes it.
+MARGIN = int(TRUNCATE * SIGMA + 0.5)
+# Blocks of 2 x 2 chunks: margin reads decode 4x, not 9x as per chunk; ~1.1 GB peak.
 BLOCK_CHUNKS = 2
 POSITION_COLUMNS = ["cycle", "tile", "y", "x", "angle"]
 
 
-def open_level(path, level):
-    tif = tifffile.TiffFile(path)
+def open_level(tif, level):
+    """Return pyramid level `level` of an open TiffFile as a zarr array."""
     store = zarr.open(tif.series[0].aszarr(), mode="r")
     if isinstance(store, zarr.Group):
-        store = store[str(level)]
-    elif level != 0:
-        sys.exit(f"{path} has no pyramid; --level must be 0")
-    return tif, store
+        return store[str(level)]
+    if level != 0:
+        sys.exit(f"{tif.filename} has no pyramid; --level must be 0")
+    return store
 
 
 def plane(arr, c, ys, xs):
@@ -69,6 +71,12 @@ class Sums:
         return cov / np.sqrt(var) if var > 0 else float("nan")
 
 
+def gaussian(x):
+    return scipy.ndimage.gaussian_filter(
+        x.astype(np.float64), SIGMA, mode="nearest", truncate=TRUNCATE
+    )
+
+
 def compare_channel(a, b, c):
     """Return (r, r_blur, max_abs_diff) for channel c of zarr arrays a and b."""
     height, width = a.shape[-2:]
@@ -91,9 +99,8 @@ def compare_channel(a, b, c):
             max_diff = max(max_diff, float((np.maximum(ca, cb) - np.minimum(ca, cb)).max()))
             mask = (ca != 0) & (cb != 0)
             raw.add(ca[mask], cb[mask])
-            # float32 halves block memory; the sums are still float64.
-            ba = scipy.ndimage.gaussian_filter(pa.astype(np.float32), SIGMA, mode="nearest")
-            bb = scipy.ndimage.gaussian_filter(pb.astype(np.float32), SIGMA, mode="nearest")
+            ba = gaussian(pa)
+            bb = gaussian(pb)
             blurred.add(ba[core][mask], bb[core][mask])
     r, r_blur = raw.r(), blurred.r()
     # Constant channels have no variance; call them identical only if no pixel differs.
@@ -118,20 +125,19 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    tif_a, a = open_level(args.a, args.level)
-    tif_b, b = open_level(args.b, args.level)
-    if a.shape != b.shape:
-        print(f"shape_mismatch\t{a.shape}\t{b.shape}")
-        return 1
-    ok = True
-    print("channel\tr\tr_blur\tmax_abs_diff")
-    for c in range(1 if a.ndim == 2 else a.shape[0]):
-        r, r_blur, max_diff = compare_channel(a, b, c)
-        print(f"{c}\t{r:.6f}\t{r_blur:.6f}\t{max_diff:g}", flush=True)
-        # "not >=" also fails on nan.
-        ok &= r >= R_MIN and r_blur >= R_BLUR_MIN
-    tif_a.close()
-    tif_b.close()
+    with tifffile.TiffFile(args.a) as tif_a, tifffile.TiffFile(args.b) as tif_b:
+        a = open_level(tif_a, args.level)
+        b = open_level(tif_b, args.level)
+        if a.shape != b.shape:
+            print(f"shape_mismatch\t{a.shape}\t{b.shape}")
+            return 1
+        ok = True
+        print("channel\tr\tr_blur\tmax_abs_diff")
+        for c in range(1 if a.ndim == 2 else a.shape[0]):
+            r, r_blur, max_diff = compare_channel(a, b, c)
+            print(f"{c}\t{r:.6f}\t{r_blur:.6f}\t{max_diff:g}", flush=True)
+            # "not >=" also fails on nan.
+            ok &= r >= R_MIN and r_blur >= R_BLUR_MIN
     if args.tiles:
         same = read_positions(args.tiles[0]) == read_positions(args.tiles[1])
         print(f"positions_identical\t{str(same).lower()}")
