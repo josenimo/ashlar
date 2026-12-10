@@ -18,6 +18,8 @@ import time
 # Worker side: the last unpickled context only; each imap call uses a new path.
 _contexts = collections.OrderedDict()
 _CONTEXT_CACHE_SIZE = 1
+# Every worker unpickles each context; log the big ones (mosaics carry dfp/ffp profiles).
+_LOG_CONTEXT_MB = 50
 
 
 def _load_context(path):
@@ -110,8 +112,16 @@ class TilePool:
         # A fresh name per call, since workers cache contexts by path.
         self._n_contexts += 1
         ctx_path = os.path.join(self.tmpdir, f"context-{self._n_contexts}.pkl")
+        t0 = time.perf_counter()
         with open(ctx_path, "wb") as f:
             pickle.dump(context, f, protocol=pickle.HIGHEST_PROTOCOL)
+        mb = os.path.getsize(ctx_path) / 2**20
+        if mb > _LOG_CONTEXT_MB:
+            print(
+                f"ashlar: parallel context for {fn.__name__}: {mb:.0f} MB pickled in"
+                f" {time.perf_counter() - t0:.1f} s",
+                file=sys.stderr,
+            )
         return self._imap_pool(fn, ctx_path, items)
 
     def _imap_inline(self, fn, context, items):

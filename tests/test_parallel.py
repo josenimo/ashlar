@@ -170,3 +170,11 @@ def test_unwritable_cwd_names_directory(tmp_path, monkeypatch):
         assert str(ro) in str(exc.value)
     finally:
         ro.chmod(0o755)
+
+
+def test_large_context_logged(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(parallel, "_LOG_CONTEXT_MB", 0)
+    with TilePool(2) as pool:
+        assert list(pool.imap(identity, b"x" * 2**20, range(2))) == [0, 1]
+    assert "ashlar: parallel context for identity: 1 MB pickled in" in capsys.readouterr().err
