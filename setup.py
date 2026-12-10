@@ -15,6 +15,8 @@ requires = [
     'scipy>=1.4.1',
     'scikit-image>=0.19.2',
     'scikit-learn>=0.21.1',
+    # Pool workers limit BLAS threads; older scikit-learn floors do not pull it in.
+    'threadpoolctl>=2.0.0',
     'tifffile>=2023.3.15',
     # tifffile needs it to decode deflate+predictor TIFFs (BaSiCPy profiles).
     'imagecodecs',

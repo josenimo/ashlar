@@ -33,7 +33,7 @@ def _run(ctx_path, fn, item):
 
 
 def _init_worker():
-    # One BLAS thread per worker: N workers x all-core BLAS pools spin (80x slower).
+    # One BLAS thread per worker; N workers x all-core BLAS pools are oversubscribed.
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[var] = "1"  # libraries loaded later
     import threadpoolctl

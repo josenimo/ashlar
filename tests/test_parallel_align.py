@@ -1,10 +1,12 @@
 """--jobs: parallel alignment must equal the serial run exactly."""
 
+import collections
 import pathlib
 import pickle
 
 import numpy as np
 import pytest
+import tifffile
 
 from ashlar import reg
 from ashlar.parallel import TilePool
@@ -51,13 +53,13 @@ def test_cli_jobs_plates_falls_back(tmp_path, monkeypatch):
     assert calls[0]["jobs"] == 1
 
 
-EX001 = pathlib.Path.home() / (
-    "Jose_BI/00_datasets/public/mcmicro_exemplar001/raw/exemplar001_cycle01.ome.tiff"
-)
+def _ome_tiff(path):
+    tifffile.imwrite(path, np.zeros((8, 8), np.uint16), ome=True)
+    return str(path)
 
 
-@pytest.mark.skipif(not EX001.exists(), reason="exemplar001 not available")
-def test_unpickled_metadata_reuses_open_reader(monkeypatch):
+@pytest.fixture
+def init_calls(monkeypatch):
     calls = []
     real_init = reg.BioformatsMetadata._init_metadata
 
@@ -65,13 +67,29 @@ def test_unpickled_metadata_reuses_open_reader(monkeypatch):
         calls.append(self.path)
         real_init(self)
 
-    monkeypatch.setattr(reg, "_open_readers", {})
+    monkeypatch.setattr(reg, "_open_readers", collections.OrderedDict())
     monkeypatch.setattr(reg.BioformatsMetadata, "_init_metadata", counting_init)
-    data = pickle.dumps(reg.BioformatsMetadata(str(EX001)))
-    assert len(calls) == 1
+    return calls
+
+
+def test_unpickled_metadata_reuses_open_reader(tmp_path, init_calls):
+    data = pickle.dumps(reg.BioformatsMetadata(_ome_tiff(tmp_path / "a.ome.tif")))
+    assert len(init_calls) == 1
     copies = [pickle.loads(data), pickle.loads(data)]
-    assert len(calls) == 2
-    assert copies[0].num_images == copies[1].num_images == 6
+    assert len(init_calls) == 2
+    assert copies[0]._reader is copies[1]._reader
+    assert copies[0].num_images == copies[1].num_images == 1
+
+
+def test_open_reader_cache_holds_two_paths(tmp_path, init_calls):
+    data = {
+        n: pickle.dumps(reg.BioformatsMetadata(_ome_tiff(tmp_path / f"{n}.ome.tif")))
+        for n in "abc"
+    }
+    for n in "abac":
+        pickle.loads(data[n])
+    # "a" was used again before "c" arrived, so "b" is the one evicted.
+    assert [pathlib.Path(p).stem for p in reg._open_readers] == ["a.ome", "c.ome"]
 
 
 def test_worker_caching_reader_keeps_recent_tiles():
@@ -79,10 +97,15 @@ def test_worker_caching_reader_keeps_recent_tiles():
     worker = pickle.loads(pickle.dumps(parent))
     for i in range(40):
         worker.read(i, 0)
-    assert len(worker._cache) == 32
+    assert list(worker._cache) == list(range(8, 40))
     assert worker.read(39, 0)[0, 0] == 39 and worker.reader.reads == 40
-    worker.read(0, 0)  # evicted, so read again
+    # Recency, not insertion: re-reading 8 makes 9 the oldest.
+    worker.read(8, 0)
+    worker.read(40, 0)
+    assert 8 in worker._cache and 9 not in worker._cache
     assert worker.reader.reads == 41
+    worker.read(5, 1)  # other channels pass through uncached
+    assert 5 not in worker._cache and worker.reader.reads == 42
     # The parent's cache stays unbounded.
     for i in range(40):
         parent.read(i, 0)

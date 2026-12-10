@@ -203,7 +203,9 @@ class PlateReader(Reader):
 
 
 # Open Java readers by path, shared by unpickled copies: safe, each process reads from one thread.
-_open_readers = {}
+_open_readers = collections.OrderedDict()
+# Current cycle plus the cycle-0 reference that LayerAligner contexts carry.
+_OPEN_READERS_MAX = 2
 
 # Tiles a worker's CachingReader keeps: register_pair reads each tile once per window size.
 _WORKER_CACHE_TILES = 32
@@ -230,11 +232,16 @@ class BioformatsMetadata(PlateMetadata):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        if self.path not in _open_readers:
+        if self.path in _open_readers:
+            _open_readers.move_to_end(self.path)
+        else:
             self._init_metadata()
             _open_readers[self.path] = (
                 self._reader, self._metadata, self._omexml_root, self.format_name
             )
+            # Live metadata objects keep evicted readers; a later unpickle re-opens.
+            while len(_open_readers) > _OPEN_READERS_MAX:
+                _open_readers.popitem(last=False)
         (self._reader, self._metadata, self._omexml_root,
          self.format_name) = _open_readers[self.path]
 
