@@ -37,10 +37,12 @@ pipeline), adds to upstream:
   Cycles count from 0, coordinates are `[y, x]` pixels unless named `_um`,
   and errors are -log NCC (lower is better).
 - `--jobs N`, parallel processing: per-tile work runs in N spawned worker
-  processes, each with its own Bio-Formats reader and no tile cache; the
-  parent keeps every order-dependent step, so output is identical for every N.
-  Single-well pyramidal OME-TIFF only; `--plates` or plain TIFF output warns
-  and runs serially. Default 1, today's serial path.
+  processes; each keeps at most 2 open Bio-Formats readers and, during
+  alignment, a 32-tile cache. The parent keeps every order-dependent step, so
+  output is identical for every N. Warnings raised inside workers print to
+  stderr but are not collected into `qc.json` `warnings`. Single-well
+  pyramidal OME-TIFF only; `--plates` or plain TIFF output warns and runs
+  serially. Default 1, today's serial path.
 
 ## Usage
 
