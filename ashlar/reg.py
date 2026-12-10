@@ -22,6 +22,7 @@ import zarr
 from . import utils
 from . import thumbnail
 from . import transform
+from .parallel import TilePool
 from . import __version__ as _version
 
 
@@ -456,13 +457,16 @@ class CachingReader(Reader):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._cache = {}
+        # Unpickled copies (pool workers) don't cache, or each would hold every tile.
+        self._cache = None
 
     @property
     def metadata(self):
         return self.reader.metadata
 
     def read(self, series, c):
+        if self._cache is None:
+            return self.reader.read(series, c)
         if c == self.channel and series in self._cache:
             img = self._cache[series]
         else:
@@ -504,7 +508,8 @@ class EdgeAligner(object):
 
     def __init__(
         self, reader, channel=0, max_shift=15, alpha=0.01, max_error=None,
-        randomize=False, filter_sigma=0.0, do_make_thumbnail=True, verbose=False
+        randomize=False, filter_sigma=0.0, do_make_thumbnail=True, verbose=False,
+        pool=None,
     ):
         self.channel = channel
         self.reader = CachingReader(reader, self.channel)
@@ -519,6 +524,7 @@ class EdgeAligner(object):
         self.do_make_thumbnail = do_make_thumbnail
         self._cache = {}
         self.errors_negative_sampled = np.empty(0)
+        self.pool = pool if pool is not None else TilePool(1)
 
     neighbors_graph = neighbors_graph
 
@@ -539,7 +545,8 @@ class EdgeAligner(object):
             return
         self.reader.thumbnail_scale = thumbnail.calculate_scale(self.reader)
         self.reader.thumbnail = thumbnail.make_thumbnail(
-            self.reader, channel=self.channel, scale=self.reader.thumbnail_scale
+            self.reader, channel=self.channel, scale=self.reader.thumbnail_scale,
+            pool=self.pool,
         )
 
     def check_overlaps(self):
@@ -558,10 +565,9 @@ class EdgeAligner(object):
             warn_data("Some neighboring tiles have zero overlap.")
 
     def identify_foreground(self):
-        energies = np.array([
-            np.linalg.norm(utils.whiten(self.reader.read(i, self.channel), 0))
-            for i in range(self.metadata.num_images)
-        ])
+        energies = np.array(list(self.pool.imap(
+            _ea_energy, self, range(self.metadata.num_images)
+        )))
         threshold = skimage.filters.threshold_otsu(energies)
         self.foreground = energies >= threshold
         # Kept for QC output.
@@ -635,15 +641,17 @@ class EdgeAligner(object):
             pairs[i] = t1, t2
             offsets[i] = o1, o2
         errors = np.empty(n)
-        for i, ((t1, t2), (offset1, offset2)) in enumerate(zip(pairs, offsets)):
+        jobs = [
+            (t1, t2, o1, o2, w)
+            for (t1, t2), (o1, o2) in zip(pairs.tolist(), offsets.tolist())
+        ]
+        for i, error in enumerate(self.pool.imap(_ea_null_error, self, jobs)):
             if self.verbose and (i % 10 == 9 or i == n - 1):
                 sys.stdout.write(
                     '\r    quantifying alignment error %d/%d' % (i + 1, n)
                 )
                 sys.stdout.flush()
-            img1 = self.reader.read(t1, self.channel)[offset1:offset1+w, :]
-            img2 = self.reader.read(t2, self.channel)[offset2:offset2+w, :]
-            _, errors[i] = utils.register(img1, img2, self.filter_sigma, upsample=1)
+            errors[i] = error
         if self.verbose:
             print()
         self.errors_negative_sampled = errors
@@ -651,11 +659,14 @@ class EdgeAligner(object):
 
     def register_all(self):
         n = self.neighbors_graph.size()
-        for i, (t1, t2) in enumerate(self.neighbors_graph.edges, 1):
+        # Graph edge order, as before: _cache order is the edges.csv row order.
+        keys = [tuple(sorted(e)) for e in self.neighbors_graph.edges]
+        results = self.pool.imap(_ea_register_edge, self, keys)
+        for i, (key, result) in enumerate(zip(keys, results), 1):
             if self.verbose:
                 sys.stdout.write('\r    aligning edge %d/%d' % (i, n))
                 sys.stdout.flush()
-            self.register_pair(t1, t2)
+            self._cache[key] = result
         if self.verbose:
             print()
         self.all_errors = np.array([x[1] for x in self._cache.values()])
@@ -867,8 +878,9 @@ class EdgeAligner(object):
 class LayerAligner(object):
 
     def __init__(self, reader, reference_aligner, channel=None, max_shift=15,
-                 filter_sigma=0.0, verbose=False):
+                 filter_sigma=0.0, verbose=False, pool=None):
         self.reader = reader
+        self.pool = pool if pool is not None else TilePool(1)
         self.reference_aligner = reference_aligner
         if channel is None:
             channel = reference_aligner.channel
@@ -903,6 +915,7 @@ class LayerAligner(object):
             self.reader,
             channel=self.channel,
             scale=self.reference_aligner.reader.thumbnail_scale,
+            pool=self.pool,
         )
 
     def coarse_align(self):
@@ -933,11 +946,11 @@ class LayerAligner(object):
         n = self.metadata.num_images
         self.shifts = np.empty((n, 2))
         self.errors = np.empty(n)
-        for i in range(n):
+        results = self.pool.imap(_la_register, self, range(n))
+        for i, (shift, error) in enumerate(results):
             if self.verbose:
                 sys.stdout.write("\r    aligning tile %d/%d" % (i + 1, n))
                 sys.stdout.flush()
-            shift, error = self.register(i)
             self.shifts[i] = shift
             self.errors[i] = error
         if self.verbose:
@@ -1036,15 +1049,13 @@ class LayerAligner(object):
     def refine_cycle_angle(self):
         n = self.metadata.num_images
         ref_foreground = self.reference_aligner.foreground[self.reference_idx]
-        angles = np.empty(n)
-        for i in range(n):
+        angles = np.full(n, np.nan)
+        tiles = np.flatnonzero(ref_foreground).tolist()
+        for i, angle in zip(tiles, self.pool.imap(_la_angle, self, tiles)):
             if self.verbose:
                 sys.stdout.write("\r    aligning tile angle %d/%d" % (i + 1, n))
                 sys.stdout.flush()
-            if ref_foreground[i]:
-                angles[i] = self.register_angle(i)
-            else:
-                angles[i] = np.nan
+            angles[i] = angle
         if self.verbose:
             print()
         self.angles = angles
@@ -1112,6 +1123,31 @@ class LayerAligner(object):
         shift += origin - its.offset_diff_frac
         plt.plot(shift[1], shift[0], 'rx')
         plt.tight_layout()
+
+
+# Pool workers: module-level so spawned processes can unpickle them.
+
+def _ea_energy(aligner, i):
+    return np.linalg.norm(utils.whiten(aligner.reader.read(i, aligner.channel), 0))
+
+
+def _ea_null_error(aligner, job):
+    t1, t2, o1, o2, w = job
+    img1 = aligner.reader.read(t1, aligner.channel)[o1:o1+w, :]
+    img2 = aligner.reader.read(t2, aligner.channel)[o2:o2+w, :]
+    return utils.register(img1, img2, aligner.filter_sigma, upsample=1)[1]
+
+
+def _ea_register_edge(aligner, key):
+    return aligner.register_pair(*key)
+
+
+def _la_angle(aligner, i):
+    return aligner.register_angle(i)
+
+
+def _la_register(aligner, i):
+    return aligner.register(i)
 
 
 class Intersection(object):

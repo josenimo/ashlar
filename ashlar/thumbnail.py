@@ -3,6 +3,7 @@ import pathlib
 import numpy as np
 import scipy.ndimage
 from . import utils
+from .parallel import TilePool
 from skimage.transform import rescale
 from skimage.registration import phase_cross_correlation
 import tifffile
@@ -22,17 +23,24 @@ def calculate_scale(reader, default_scale=0.05, min_size=1000):
     return scale
 
 
-def make_thumbnail(reader, channel=0, scale=0.05):
+def _thumb_tile(ctx, i):
+    reader, channel, scale = ctx
+    return rescale(reader.read(c=channel, series=i), scale)
+
+
+def make_thumbnail(reader, channel=0, scale=0.05, pool=None):
+    if pool is None:
+        pool = TilePool(1)
     positions = reader.metadata.positions - reader.metadata.origin
     full_shape = (positions + reader.metadata.size).max(axis=0)
     mshape = np.ceil(full_shape * scale).astype(int)
     mosaic = np.zeros(mshape, dtype=np.uint16)
     total = reader.metadata.num_images
-    for i, pos_s in enumerate(positions * scale):
+    tiles = pool.imap(_thumb_tile, (reader, channel, scale), range(total))
+    # Blending depends on paste order, so pasting stays here, in tile order.
+    for i, (pos_s, img_s) in enumerate(zip(positions * scale, tiles)):
         sys.stdout.write("\r    assembling thumbnail %d/%d" % (i + 1, total))
         sys.stdout.flush()
-        img = reader.read(c=channel, series=i)
-        img_s = rescale(img, scale)
         utils.paste(mosaic, img_s, pos_s, 0, utils.pastefunc_blend)
     print()
     return mosaic

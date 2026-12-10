@@ -83,7 +83,7 @@ def make_cycle(image, offset, angle, seed, stage_scale=1.0, jitter=3):
     return ArrayReader(image, nominal, true, seed)
 
 
-def make_aligners():
+def make_aligners(pool=None):
     """Stitch cycle 0 and register cycles 1 (shifted) and 2 (rotated) to it."""
     image = texture((STEP * GRID + 200, STEP * GRID + 200))
     readers = [
@@ -91,11 +91,11 @@ def make_aligners():
         make_cycle(image, (12, -7), 0, 2),
         make_cycle(image, (5, 5), 0.8, 3),
     ]
-    ea = reg.EdgeAligner(readers[0], channel=0, max_shift=20)
+    ea = reg.EdgeAligner(readers[0], channel=0, max_shift=20, pool=pool)
     ea.run()
     las = []
     for r in readers[1:]:
-        la = reg.LayerAligner(r, ea, channel=0, max_shift=20)
+        la = reg.LayerAligner(r, ea, channel=0, max_shift=20, pool=pool)
         la.run()
         las.append(la)
     return [ea, *las]

@@ -7,6 +7,7 @@ import pathlib
 import blessed
 from .. import __version__ as VERSION
 from .. import reg
+from ..parallel import TilePool
 from ..reg import PlateReader, BioformatsReader
 from ..filepattern import FilePatternReader
 from ..fileseries import FileSeriesReader
@@ -114,6 +115,12 @@ def main(argv=sys.argv):
         help='Enable plate mode for HTS data',
     )
     parser.add_argument(
+        '--jobs', type=positive_int, default=1, metavar='N',
+        help=('Number of worker processes. Output is identical for every N.'
+              ' Applies to single-well pyramidal OME-TIFF output only;'
+              ' otherwise runs serially.'),
+    )
+    parser.add_argument(
         "--report", metavar="FILE", type=str_file_pdf,
         help=("Generate quality control report in FILE in PDF format. FILE"
               " must end in .pdf (default: no report)"),
@@ -190,6 +197,14 @@ def main(argv=sys.argv):
         print_error("--tile-size can only be used with OME-TIFF output")
         return 1
 
+    if args.jobs > 1 and (args.plates or not args.pyramid):
+        warnings.warn(
+            "--jobs > 1 applies to single-well pyramidal OME-TIFF output only;"
+            " running serially",
+            reg.Warning,
+        )
+        args.jobs = 1
+
     qc_args = {
         k: (str(v) if isinstance(v, pathlib.Path) else v)
         for k, v in vars(args).items()
@@ -242,7 +257,7 @@ def main(argv=sys.argv):
                 args.flip_y, ffp_paths, dfp_paths, args.barrel_correction,
                 aligner_args, mosaic_args, args.pyramid, args.quiet,
                 report_path=args.report, qc_path=args.qc_output,
-                qc_args=qc_args,
+                qc_args=qc_args, jobs=args.jobs,
             )
         else:
             mosaic_path_format = str(output_path / args.filename_format)
@@ -250,7 +265,7 @@ def main(argv=sys.argv):
                 filepaths, mosaic_path_format, args.flip_x, args.flip_y,
                 ffp_paths, dfp_paths, args.barrel_correction, aligner_args,
                 mosaic_args, args.pyramid, args.report, args.quiet,
-                qc_path=args.qc_output, qc_args=qc_args,
+                qc_path=args.qc_output, qc_args=qc_args, jobs=args.jobs,
             )
     except ProcessingError as e:
         print_error(str(e))
@@ -260,7 +275,7 @@ def main(argv=sys.argv):
 def process_single(
     filepaths, output_path_format, flip_x, flip_y, ffp_paths, dfp_paths,
     barrel_correction, aligner_args, mosaic_args, pyramid, report_path, quiet,
-    plate_well=None, qc_path=None, qc_args=None
+    plate_well=None, qc_path=None, qc_args=None, jobs=1
 ):
 
     mosaic_args = mosaic_args.copy()
@@ -271,86 +286,89 @@ def process_single(
     if barrel_correction:
         mosaic_args["barrel_correction"] = barrel_correction
 
-    if not quiet:
-        print("Stitching and registering input images")
-        print('Cycle 0:')
-        print('    reading %s' % filepaths[0])
-    reader = build_reader(filepaths[0], barrel_correction, plate_well=plate_well)
-    process_axis_flip(reader, flip_x, flip_y)
-    ea_args = aligner_args.copy()
-    # Copy so plate mode passes the stitching-only args to every well.
-    aligner_args = aligner_args.copy()
-    for arg in ("alpha", "max_error"):
-        aligner_args.pop(arg, None)
-    # Skip thumbnail unless 2+ cycles, report or QC output is enabled.
-    if len(filepaths) == 1 and report_path is None and qc_path is None:
-        ea_args['do_make_thumbnail'] = False
-    edge_aligner = reg.EdgeAligner(reader, **ea_args)
-    edge_aligner.run()
-    mshape = edge_aligner.mosaic_shape
-    mosaic_args_final = mosaic_args.copy()
-    if ffp_paths:
-        mosaic_args_final['ffp_path'] = ffp_paths[0]
-    if dfp_paths:
-        mosaic_args_final['dfp_path'] = dfp_paths[0]
-    mosaics.append(reg.Mosaic(edge_aligner, mshape, **mosaic_args_final))
-
-    for cycle, filepath in enumerate(filepaths[1:], 1):
+    with TilePool(jobs) as pool:
         if not quiet:
-            print('Cycle %d:' % cycle)
-            print('    reading %s' % filepath)
-        reader = build_reader(filepath, barrel_correction, plate_well=plate_well)
+            print("Stitching and registering input images")
+            print('Cycle 0:')
+            print('    reading %s' % filepaths[0])
+        reader = build_reader(filepaths[0], barrel_correction, plate_well=plate_well)
         process_axis_flip(reader, flip_x, flip_y)
-        layer_aligner = reg.LayerAligner(reader, edge_aligner, **aligner_args)
-        layer_aligner.run()
+        ea_args = aligner_args.copy()
+        # Copy so plate mode passes the stitching-only args to every well.
+        aligner_args = aligner_args.copy()
+        for arg in ("alpha", "max_error"):
+            aligner_args.pop(arg, None)
+        # Skip thumbnail unless 2+ cycles, report or QC output is enabled.
+        if len(filepaths) == 1 and report_path is None and qc_path is None:
+            ea_args['do_make_thumbnail'] = False
+        edge_aligner = reg.EdgeAligner(reader, pool=pool, **ea_args)
+        edge_aligner.run()
+        mshape = edge_aligner.mosaic_shape
         mosaic_args_final = mosaic_args.copy()
         if ffp_paths:
-            mosaic_args_final['ffp_path'] = ffp_paths[cycle]
+            mosaic_args_final['ffp_path'] = ffp_paths[0]
         if dfp_paths:
-            mosaic_args_final['dfp_path'] = dfp_paths[cycle]
-        mosaics.append(reg.Mosaic(layer_aligner, mshape, **mosaic_args_final))
+            mosaic_args_final['dfp_path'] = dfp_paths[0]
+        mosaics.append(reg.Mosaic(edge_aligner, mshape, **mosaic_args_final))
 
-    # Write QC before the (slow) mosaic so it survives a failed write.
-    aligners = [m.aligner for m in mosaics]
-    qc_kwargs = dict(
-        filepaths=filepaths, args=qc_args, warnings=unique_warnings(),
-    )
-    # QC must never cost the mosaic: report a failure and carry on writing.
-    summary = None
-    if qc_path:
+        for cycle, filepath in enumerate(filepaths[1:], 1):
+            if not quiet:
+                print('Cycle %d:' % cycle)
+                print('    reading %s' % filepath)
+            reader = build_reader(filepath, barrel_correction, plate_well=plate_well)
+            process_axis_flip(reader, flip_x, flip_y)
+            layer_aligner = reg.LayerAligner(
+                reader, edge_aligner, pool=pool, **aligner_args
+            )
+            layer_aligner.run()
+            mosaic_args_final = mosaic_args.copy()
+            if ffp_paths:
+                mosaic_args_final['ffp_path'] = ffp_paths[cycle]
+            if dfp_paths:
+                mosaic_args_final['dfp_path'] = dfp_paths[cycle]
+            mosaics.append(reg.Mosaic(layer_aligner, mshape, **mosaic_args_final))
+
+        # Write QC before the (slow) mosaic so it survives a failed write.
+        aligners = [m.aligner for m in mosaics]
+        qc_kwargs = dict(
+            filepaths=filepaths, args=qc_args, warnings=unique_warnings(),
+        )
+        # QC must never cost the mosaic: report a failure and carry on writing.
+        summary = None
+        if qc_path:
+            if not quiet:
+                print()
+                print(f"Writing QC output to {qc_path}")
+            try:
+                summary = write_qc(qc_path, aligners, **qc_kwargs)
+            except Exception:
+                traceback.print_exc()
+                print_error("QC output failed; continuing with the mosaic")
+        if report_path:
+            if not quiet:
+                print(f"Writing QC report to {report_path}")
+            try:
+                generate_report(
+                    report_path, aligners,
+                    summary or summarize(aligners, **qc_kwargs),
+                )
+            except Exception:
+                traceback.print_exc()
+                print_error("QC report failed; continuing with the mosaic")
+
+        # Disable reader caching to save memory during mosaicing and writing.
+        if hasattr(edge_aligner.reader, "thumbnail"):
+            edge_aligner.reader.reader.thumbnail = edge_aligner.reader.thumbnail
+        edge_aligner.reader = edge_aligner.reader.reader
+
         if not quiet:
             print()
-            print(f"Writing QC output to {qc_path}")
-        try:
-            summary = write_qc(qc_path, aligners, **qc_kwargs)
-        except Exception:
-            traceback.print_exc()
-            print_error("QC output failed; continuing with the mosaic")
-    if report_path:
-        if not quiet:
-            print(f"Writing QC report to {report_path}")
-        try:
-            generate_report(
-                report_path, aligners,
-                summary or summarize(aligners, **qc_kwargs),
-            )
-        except Exception:
-            traceback.print_exc()
-            print_error("QC report failed; continuing with the mosaic")
-
-    # Disable reader caching to save memory during mosaicing and writing.
-    if hasattr(edge_aligner.reader, "thumbnail"):
-        edge_aligner.reader.reader.thumbnail = edge_aligner.reader.thumbnail
-    edge_aligner.reader = edge_aligner.reader.reader
-
-    if not quiet:
-        print()
-        print(f"Merging tiles and writing to {output_path_format}")
-    writer_class = reg.PyramidWriter if pyramid else reg.TiffListWriter
-    writer = writer_class(
-        mosaics, output_path_format, verbose=not quiet, **writer_args
-    )
-    writer.run()
+            print(f"Merging tiles and writing to {output_path_format}")
+        writer_class = reg.PyramidWriter if pyramid else reg.TiffListWriter
+        writer = writer_class(
+            mosaics, output_path_format, verbose=not quiet, **writer_args
+        )
+        writer.run()
 
     return 0
 
@@ -358,7 +376,7 @@ def process_single(
 def process_plates(
     filepaths, output_path, filename_format, flip_x, flip_y, ffp_paths,
     dfp_paths, barrel_correction, aligner_args, mosaic_args, pyramid, quiet,
-    report_path=None, qc_path=None, qc_args=None
+    report_path=None, qc_path=None, qc_args=None, jobs=1
 ):
 
     temp_reader = build_reader(filepaths[0])
@@ -394,6 +412,7 @@ def process_plates(
                     ffp_paths, dfp_paths, barrel_correction, aligner_args,
                     mosaic_args, pyramid, well_report, quiet,
                     plate_well=(p, w), qc_path=well_qc, qc_args=qc_args,
+                    jobs=jobs,
                 )
             else:
                 print("Skipping -- No images found.")
@@ -526,6 +545,13 @@ class HelpFormatter(argparse.HelpFormatter):
             if action.option_strings or action.nargs in defaulting_nargs:
                 help += " (default: %(default)s)"
         return help
+
+
+def positive_int(v):
+    n = int(v)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1: '{v}'")
+    return n
 
 
 def str_file_pdf(v):
