@@ -86,6 +86,7 @@ class TilePool:
         self.max_in_flight = max_in_flight or 4 * self.jobs
         self.tmpdir = None
         self._executor = None
+        self._seen = {}  # pid -> Process, every worker this pool has started
         self._n_contexts = 0
 
     def __reduce__(self):
@@ -139,6 +140,8 @@ class TilePool:
 
         def submit(item):
             pending.append((item, self._executor.submit(_run, ctx_path, fn, item)))
+            # Remember workers: a broken executor may drop them before we read their exit codes.
+            self._seen.update(self._executor._processes or {})
 
         try:
             for item in itertools.islice(items, self.max_in_flight):
@@ -148,47 +151,61 @@ class TilePool:
                 try:
                     result = future.result()
                 except concurrent.futures.process.BrokenProcessPool:
-                    print(
-                        "ashlar: a parallel worker died (killed, out of memory or crashed)"
-                        f" during {fn.__name__}; item {item!r} was pending",
-                        file=sys.stderr,
-                    )
-                    exitcodes = self._exitcodes()
-                    print(f"ashlar: parallel worker exit codes: {exitcodes}", file=sys.stderr)
-                    code = _signal_exit_code(exitcodes)
-                    # Exit 128 + signal, as a shell would, so the pipeline retries OOM kills.
-                    if code is not None:
-                        raise SystemExit(code)
                     raise
                 except Exception:
                     _report_failure(fn, item)
                     raise
                 for next_item in itertools.islice(items, 1):
+                    item = next_item
                     submit(next_item)
                 yield result
+        # A dead worker can surface on result() or, once the pool is marked broken, on submit().
+        except concurrent.futures.process.BrokenProcessPool as e:
+            self._exit_for_dead_worker(fn, item, e)
         finally:
             for _, future in pending:
                 future.cancel()
             with contextlib.suppress(FileNotFoundError):
                 os.remove(ctx_path)
 
+    def _exit_for_dead_worker(self, fn, item, exc):
+        print(
+            "ashlar: a parallel worker died (killed, out of memory or crashed)"
+            f" during {fn.__name__}, near item {item!r}",
+            file=sys.stderr,
+        )
+        exitcodes = self._exitcodes()
+        print(f"ashlar: parallel worker exit codes: {exitcodes}", file=sys.stderr)
+        code = _signal_exit_code(exitcodes)
+        if code is None and (None in exitcodes or not exitcodes):
+            # Abrupt worker deaths are almost always kills; a retry is the safe default.
+            print("ashlar: a worker's exit status is unknown; exiting 137 as for a kill", file=sys.stderr)
+            code = 128 + signal.SIGKILL
+        # Exit 128 + signal, as a shell would, so the pipeline retries OOM kills.
+        if code is not None:
+            raise SystemExit(code) from exc
+        raise exc
+
     def _workers(self):
-        if self._executor is None or not self._executor._processes:
-            return []
-        return list(self._executor._processes.values())
+        if self._executor is not None and self._executor._processes:
+            self._seen.update(self._executor._processes)
+        return list(self._seen.values())
 
     def _exitcodes(self, timeout=5):
-        # A dead worker's pipe closes a moment before it can be reaped; the executor stops the rest.
+        # The executor's thread may reap a dead worker first, so poll until every code is recorded.
         deadline = time.monotonic() + timeout
         workers = self._workers()
-        for w in workers:
-            w.join(max(0, deadline - time.monotonic()))
-        return [w.exitcode for w in workers]
+        while True:
+            codes = [w.exitcode for w in workers]
+            if None not in codes or time.monotonic() >= deadline:
+                return codes
+            time.sleep(0.05)
 
     def close(self):
         """Cancel pending work, stop the workers and delete the temp dir."""
         if self._executor is not None:
-            workers = self._workers()
+            # Only the executor's live workers: a reaped worker's pid may already belong to another process.
+            workers = list((self._executor._processes or {}).values())
             self._executor.shutdown(wait=False, cancel_futures=True)
             for w in workers:
                 w.terminate()
@@ -198,6 +215,7 @@ class TilePool:
                     w.kill()
                     w.join()
             self._executor = None
+            self._seen = {}
         if self.tmpdir is not None:
             shutil.rmtree(self.tmpdir, ignore_errors=True)
             self.tmpdir = None
