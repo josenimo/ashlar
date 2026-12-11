@@ -1,3 +1,4 @@
+import collections
 import functools
 import itertools
 import warnings
@@ -181,12 +182,23 @@ def fourier_shift(img, shift):
     return img_s.real
 
 
+# A tile ready to paste: img is final (rotated, shifted, cropped, target dtype); (yi, xi) is its top-left.
+PreparedTile = collections.namedtuple("PreparedTile", "img yi xi")
+
+
 def paste(target, img, pos, angle, func=None):
     """Composite img into target."""
+    tile = prepare_tile(img, pos, angle, target.shape, target.dtype)
+    if tile is not None:
+        paste_prepared(target, tile, func=func)
+
+
+def prepare_tile(img, pos, angle, target_shape, target_dtype):
+    """Rotate, shift and crop img for pasting at pos; None if nothing lands in the target."""
     pos = np.array(pos)
     # Bail out if destination region is out of bounds.
-    if np.any(pos >= target.shape[:2]) or np.any(pos + img.shape[:2] < 0):
-        return
+    if np.any(pos >= target_shape[:2]) or np.any(pos + img.shape[:2] < 0):
+        return None
     if angle != 0:
         orig_shape = img.shape
         img = scipy.ndimage.rotate(img, angle)
@@ -201,8 +213,8 @@ def paste(target, img, pos, angle, func=None):
     if xi < 0:
         img = img[:, -xi:]
         xi = 0
-    target_slice = target[yi:yi+img.shape[0], xi:xi+img.shape[1]]
-    img = crop_like(img, target_slice)
+    # Same crop as slicing target[yi:yi+h, xi:xi+w], without the target array.
+    img = img[:max(0, target_shape[0] - yi), :max(0, target_shape[1] - xi)]
     # Skip expensive sub-pixel shift if fractional position is zero.
     if pos_f.any():
         if img.ndim == 2:
@@ -219,13 +231,21 @@ def paste(target, img, pos, angle, func=None):
         x1 = None if pos_f[1] <= 0 else 1
         x2 = None if pos_f[1] >= 0 else -1
         img = img[y1:y2, x1:x2]
-        target_slice = target_slice[y1:y2, x1:x2]
+        yi += y1 or 0
+        xi += x1 or 0
         # Exit if image area is zero after subpixel shift.
         if not np.all(img.shape):
-            return
+            return None
     if np.issubdtype(img.dtype, np.floating):
         np.clip(img, 0, 1, img)
-    img = dtype_convert(img, target.dtype)
+    img = dtype_convert(img, target_dtype)
+    return PreparedTile(img, int(yi), int(xi))
+
+
+def paste_prepared(target, tile, func=None):
+    """Composite a prepare_tile result into target."""
+    img = tile.img
+    target_slice = target[tile.yi:tile.yi+img.shape[0], tile.xi:tile.xi+img.shape[1]]
     if func is None:
         target_slice[:] = img
     elif isinstance(func, np.ufunc):

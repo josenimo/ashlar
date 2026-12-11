@@ -36,6 +36,13 @@ pipeline), adds to upstream:
 
   Cycles count from 0, coordinates are `[y, x]` pixels unless named `_um`,
   and errors are -log NCC (lower is better).
+- `--jobs N`, parallel processing: per-tile work runs in N spawned worker
+  processes; each keeps at most 2 open Bio-Formats readers and, during
+  alignment, a 32-tile cache. The parent keeps every order-dependent step, so
+  output is identical for every N. Warnings raised inside workers print to
+  stderr but are not collected into `qc.json` `warnings`. Single-well
+  pyramidal OME-TIFF only; `--plates` or plain TIFF output warns and runs
+  serially. Default 1, today's serial path.
 
 ## Usage
 
@@ -45,7 +52,7 @@ ashlar [-h] [-o PATH] [-c CHANNEL] [--flip-x] [--flip-y]
        [--output-channels CHANNEL [CHANNEL ...]] [-m SHIFT]
        [--stitch-alpha ALPHA] [--filter-sigma SIGMA]
        [--tile-size PIXELS] [--ffp FILE [FILE ...]]
-       [--dfp FILE [FILE ...]] [--plates] [-q] [--version]
+       [--dfp FILE [FILE ...]] [--plates] [--jobs N] [-q] [--version]
        FILE [FILE ...]
 
 Stitch and align multi-tile cyclic microscope images
@@ -96,6 +103,9 @@ optional arguments:
                         must match input files. (default: no dark field
                         correction)
   --plates              Enable plate mode for HTS data
+  --jobs N              Number of worker processes. Output is identical for
+                        every N. Applies to single-well pyramidal OME-TIFF
+                        output only; otherwise runs serially. (default: 1)
   -q, --quiet           Suppress progress display
   --version             Show program's version number and exit
 ```

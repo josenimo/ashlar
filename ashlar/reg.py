@@ -1,9 +1,11 @@
 import sys
+import collections
 import math
 import time
 import warnings
 import xml.etree.ElementTree
 import pathlib
+import uuid
 import jnius_config
 import numpy as np
 import scipy.ndimage
@@ -22,6 +24,7 @@ import zarr
 from . import utils
 from . import thumbnail
 from . import transform
+from .parallel import TilePool
 from . import __version__ as _version
 
 
@@ -200,6 +203,15 @@ class PlateReader(Reader):
     pass
 
 
+# Open Java readers by path, shared by unpickled copies: safe, each process reads from one thread.
+_open_readers = collections.OrderedDict()
+# Current cycle plus the cycle-0 reference that LayerAligner contexts carry.
+_OPEN_READERS_MAX = 2
+
+# Tiles a worker's CachingReader keeps: register_pair reads each tile once per window size.
+_WORKER_CACHE_TILES = 32
+
+
 class BioformatsMetadata(PlateMetadata):
 
     _pixel_dtypes = {
@@ -221,7 +233,18 @@ class BioformatsMetadata(PlateMetadata):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._init_metadata()
+        if self.path in _open_readers:
+            _open_readers.move_to_end(self.path)
+        else:
+            self._init_metadata()
+            _open_readers[self.path] = (
+                self._reader, self._metadata, self._omexml_root, self.format_name
+            )
+            # Live metadata objects keep evicted readers; a later unpickle re-opens.
+            while len(_open_readers) > _OPEN_READERS_MAX:
+                _open_readers.popitem(last=False)
+        (self._reader, self._metadata, self._omexml_root,
+         self.format_name) = _open_readers[self.path]
 
     def _init_metadata(self):
 
@@ -447,7 +470,8 @@ class CachingReader(Reader):
     def __init__(self, reader, channel):
         self.reader = reader
         self.channel = channel
-        self._cache = {}
+        self._cache = collections.OrderedDict()
+        self._max_tiles = None
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -456,19 +480,24 @@ class CachingReader(Reader):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._cache = {}
+        # Unpickled copies (pool workers) keep recent tiles only, not every tile.
+        self._cache = collections.OrderedDict()
+        self._max_tiles = _WORKER_CACHE_TILES
 
     @property
     def metadata(self):
         return self.reader.metadata
 
     def read(self, series, c):
-        if c == self.channel and series in self._cache:
-            img = self._cache[series]
-        else:
-            img = self.reader.read(series, c)
-        if c == self.channel and series not in self._cache:
-            self._cache[series] = img
+        if c != self.channel:
+            return self.reader.read(series, c)
+        if series in self._cache:
+            self._cache.move_to_end(series)
+            return self._cache[series]
+        img = self.reader.read(series, c)
+        self._cache[series] = img
+        if self._max_tiles is not None and len(self._cache) > self._max_tiles:
+            self._cache.popitem(last=False)
         return img
 
 
@@ -504,7 +533,8 @@ class EdgeAligner(object):
 
     def __init__(
         self, reader, channel=0, max_shift=15, alpha=0.01, max_error=None,
-        randomize=False, filter_sigma=0.0, do_make_thumbnail=True, verbose=False
+        randomize=False, filter_sigma=0.0, do_make_thumbnail=True, verbose=False,
+        pool=None,
     ):
         self.channel = channel
         self.reader = CachingReader(reader, self.channel)
@@ -519,6 +549,7 @@ class EdgeAligner(object):
         self.do_make_thumbnail = do_make_thumbnail
         self._cache = {}
         self.errors_negative_sampled = np.empty(0)
+        self.pool = pool if pool is not None else TilePool(1)
 
     neighbors_graph = neighbors_graph
 
@@ -539,7 +570,8 @@ class EdgeAligner(object):
             return
         self.reader.thumbnail_scale = thumbnail.calculate_scale(self.reader)
         self.reader.thumbnail = thumbnail.make_thumbnail(
-            self.reader, channel=self.channel, scale=self.reader.thumbnail_scale
+            self.reader, channel=self.channel, scale=self.reader.thumbnail_scale,
+            pool=self.pool,
         )
 
     def check_overlaps(self):
@@ -558,10 +590,9 @@ class EdgeAligner(object):
             warn_data("Some neighboring tiles have zero overlap.")
 
     def identify_foreground(self):
-        energies = np.array([
-            np.linalg.norm(utils.whiten(self.reader.read(i, self.channel), 0))
-            for i in range(self.metadata.num_images)
-        ])
+        energies = np.array(list(self.pool.imap(
+            _ea_energy, self, range(self.metadata.num_images)
+        )))
         threshold = skimage.filters.threshold_otsu(energies)
         self.foreground = energies >= threshold
         # Kept for QC output.
@@ -635,15 +666,17 @@ class EdgeAligner(object):
             pairs[i] = t1, t2
             offsets[i] = o1, o2
         errors = np.empty(n)
-        for i, ((t1, t2), (offset1, offset2)) in enumerate(zip(pairs, offsets)):
+        jobs = [
+            (t1, t2, o1, o2, w)
+            for (t1, t2), (o1, o2) in zip(pairs.tolist(), offsets.tolist())
+        ]
+        for i, error in enumerate(self.pool.imap(_ea_null_error, self, jobs)):
             if self.verbose and (i % 10 == 9 or i == n - 1):
                 sys.stdout.write(
                     '\r    quantifying alignment error %d/%d' % (i + 1, n)
                 )
                 sys.stdout.flush()
-            img1 = self.reader.read(t1, self.channel)[offset1:offset1+w, :]
-            img2 = self.reader.read(t2, self.channel)[offset2:offset2+w, :]
-            _, errors[i] = utils.register(img1, img2, self.filter_sigma, upsample=1)
+            errors[i] = error
         if self.verbose:
             print()
         self.errors_negative_sampled = errors
@@ -651,11 +684,14 @@ class EdgeAligner(object):
 
     def register_all(self):
         n = self.neighbors_graph.size()
-        for i, (t1, t2) in enumerate(self.neighbors_graph.edges, 1):
+        # Graph edge order, as before: _cache order is the edges.csv row order.
+        keys = [tuple(sorted(e)) for e in self.neighbors_graph.edges]
+        results = self.pool.imap(_ea_register_edge, self, keys)
+        for i, (key, result) in enumerate(zip(keys, results), 1):
             if self.verbose:
                 sys.stdout.write('\r    aligning edge %d/%d' % (i, n))
                 sys.stdout.flush()
-            self.register_pair(t1, t2)
+            self._cache[key] = result
         if self.verbose:
             print()
         self.all_errors = np.array([x[1] for x in self._cache.values()])
@@ -867,8 +903,9 @@ class EdgeAligner(object):
 class LayerAligner(object):
 
     def __init__(self, reader, reference_aligner, channel=None, max_shift=15,
-                 filter_sigma=0.0, verbose=False):
+                 filter_sigma=0.0, verbose=False, pool=None):
         self.reader = reader
+        self.pool = pool if pool is not None else TilePool(1)
         self.reference_aligner = reference_aligner
         if channel is None:
             channel = reference_aligner.channel
@@ -903,6 +940,7 @@ class LayerAligner(object):
             self.reader,
             channel=self.channel,
             scale=self.reference_aligner.reader.thumbnail_scale,
+            pool=self.pool,
         )
 
     def coarse_align(self):
@@ -933,11 +971,11 @@ class LayerAligner(object):
         n = self.metadata.num_images
         self.shifts = np.empty((n, 2))
         self.errors = np.empty(n)
-        for i in range(n):
+        results = self.pool.imap(_la_register, self, range(n))
+        for i, (shift, error) in enumerate(results):
             if self.verbose:
                 sys.stdout.write("\r    aligning tile %d/%d" % (i + 1, n))
                 sys.stdout.flush()
-            shift, error = self.register(i)
             self.shifts[i] = shift
             self.errors[i] = error
         if self.verbose:
@@ -1036,15 +1074,13 @@ class LayerAligner(object):
     def refine_cycle_angle(self):
         n = self.metadata.num_images
         ref_foreground = self.reference_aligner.foreground[self.reference_idx]
-        angles = np.empty(n)
-        for i in range(n):
+        angles = np.full(n, np.nan)
+        tiles = np.flatnonzero(ref_foreground).tolist()
+        for i, angle in zip(tiles, self.pool.imap(_la_angle, self, tiles)):
             if self.verbose:
                 sys.stdout.write("\r    aligning tile angle %d/%d" % (i + 1, n))
                 sys.stdout.flush()
-            if ref_foreground[i]:
-                angles[i] = self.register_angle(i)
-            else:
-                angles[i] = np.nan
+            angles[i] = angle
         if self.verbose:
             print()
         self.angles = angles
@@ -1114,6 +1150,41 @@ class LayerAligner(object):
         plt.tight_layout()
 
 
+# Pool workers: module-level so spawned processes can unpickle them.
+
+def _ea_energy(aligner, i):
+    return np.linalg.norm(utils.whiten(aligner.reader.read(i, aligner.channel), 0))
+
+
+def _ea_null_error(aligner, job):
+    t1, t2, o1, o2, w = job
+    img1 = aligner.reader.read(t1, aligner.channel)[o1:o1+w, :]
+    img2 = aligner.reader.read(t2, aligner.channel)[o2:o2+w, :]
+    return utils.register(img1, img2, aligner.filter_sigma, upsample=1)[1]
+
+
+def _ea_register_edge(aligner, key):
+    return aligner.register_pair(*key)
+
+
+def _la_angle(aligner, i):
+    return aligner.register_angle(i)
+
+
+def _la_register(aligner, i):
+    return aligner.register(i)
+
+
+def _mosaic_tile(mosaic, item):
+    channel, si = item
+    img = mosaic.aligner.reader.read(c=channel, series=si)
+    img = mosaic.correct_illumination(img, channel)
+    angle = getattr(mosaic.aligner, "cycle_angle", 0)
+    return utils.prepare_tile(
+        img, mosaic.aligner.positions[si], angle, mosaic.shape, mosaic.dtype
+    )
+
+
 class Intersection(object):
 
     def __init__(self, corners1, corners2, min_size=0):
@@ -1143,9 +1214,10 @@ class Mosaic(object):
     def __init__(
         self, aligner, shape, channels=None, ffp_path=None, dfp_path=None,
         flip_mosaic_x=False, flip_mosaic_y=False, barrel_correction=None,
-        pastefunc = utils.pastefunc_blend, verbose=False
+        pastefunc = utils.pastefunc_blend, verbose=False, pool=None
     ):
         self.aligner = aligner
+        self.pool = pool if pool is not None else TilePool(1)
         self.shape = tuple(shape)
         self.channels = self._sanitize_channels(channels)
         self.flip_mosaic_x = flip_mosaic_x
@@ -1249,14 +1321,15 @@ class Mosaic(object):
                     f"out array shape {out.shape} does not match Mosaic"
                     f" shape {self.shape}"
                 )
-        angle = getattr(self.aligner, "cycle_angle", 0)
-        for si, position in enumerate(self.aligner.positions):
+        items = ((channel, si) for si in range(num_tiles))
+        tiles = self.pool.imap(_mosaic_tile, self, items)
+        # Workers prepare tiles; blending depends on what is already pasted, so it stays in order here.
+        for si, tile in enumerate(tiles):
             if self.verbose:
                 sys.stdout.write(f"\r        merging tile {si + 1}/{num_tiles}")
                 sys.stdout.flush()
-            img = self.aligner.reader.read(c=channel, series=si)
-            img = self.correct_illumination(img, channel)
-            utils.paste(out, img, position, angle, func=self.pastefunc)
+            if tile is not None:
+                utils.paste_prepared(out, tile, func=self.pastefunc)
         # Memory-conserving axis flips.
         if self.flip_mosaic_x:
             for i in range(len(out)):
@@ -1277,10 +1350,16 @@ class Mosaic(object):
         return img
 
 
+def fixed_uuid(filename: str) -> str:
+    "OME UUID derived from the output base name, for reproducible files."
+    return "urn:uuid:" + str(uuid.uuid5(uuid.NAMESPACE_URL, filename))
+
+
 class PyramidWriter:
 
     def __init__(
-        self, mosaics, path, scale=2, tile_size=1024, peak_size=1024, verbose=False
+        self, mosaics, path, scale=2, tile_size=1024, peak_size=1024,
+        verbose=False, uuid=None,
     ):
         if any(m.shape != mosaics[0].shape for m in mosaics[1:]):
             raise ValueError("mosaics must all have the same shape")
@@ -1292,6 +1371,7 @@ class PyramidWriter:
         self.tile_size = tile_size
         self.peak_size = peak_size
         self.verbose = verbose
+        self.uuid = uuid
 
     @property
     def ref_mosaic(self):
@@ -1346,7 +1426,11 @@ class PyramidWriter:
             for ci, channel in enumerate(mosaic.channels):
                 if self.verbose:
                     print(f"    Channel {channel}:")
+                t0 = time.perf_counter()
                 img = mosaic.assemble_channel(channel)
+                if self.verbose:
+                    dt = time.perf_counter() - t0
+                    print(f"    Channel {channel}: assembled in {dt:.1f} s")
                 for y in range(0, h, th):
                     for x in range(0, w, tw):
                         # Returning a copy makes the array contiguous, avoiding
@@ -1393,7 +1477,12 @@ class PyramidWriter:
                 "PhysicalSizeY": pixel_size, "PhysicalSizeYUnit": "\u00b5m"
             },
         }
+        if self.uuid is not None:
+            metadata["UUID"] = self.uuid
+        # tifffile's default thread count is the node's CPUs, not the task's.
+        maxworkers = self.ref_mosaic.pool.jobs
         with tifffile.TiffWriter(self.path, ome=True, bigtiff=True) as tiff:
+            t0 = time.perf_counter()
             tiff.write(
                 data=self.base_tiles(),
                 metadata=metadata,
@@ -1408,14 +1497,18 @@ class PyramidWriter:
                 photometric="minisblack",
                 compression="adobe_deflate",
                 predictor=True,
+                maxworkers=maxworkers,
             )
             if self.verbose:
+                dt = time.perf_counter() - t0
+                print(f"Base level (assembly + write) in {dt:.1f} s")
                 print("Generating pyramid")
             for level, (shape, tile_shape) in enumerate(
                 zip(self.level_full_shapes[1:], self.tile_shapes[1:]), 1
             ):
                 if self.verbose:
                     print(f"    Level {level} ({shape[2]} x {shape[1]})")
+                t0 = time.perf_counter()
                 tiff.write(
                     data=self.subres_tiles(level),
                     shape=shape,
@@ -1424,9 +1517,15 @@ class PyramidWriter:
                     tile=tile_shape,
                     compression="adobe_deflate",
                     predictor=True,
+                    maxworkers=maxworkers,
                 )
                 if self.verbose:
+                    dt = time.perf_counter() - t0
                     print()
+                    print(
+                        f"    Level {level} ({shape[2]} x {shape[1]})"
+                        f" written in {dt:.1f} s"
+                    )
 
 
 class TiffListWriter:

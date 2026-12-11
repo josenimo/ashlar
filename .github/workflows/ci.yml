@@ -26,7 +26,7 @@ jobs:
           # Run from a copy so the installed package (with its BioFormats jar) is imported,
           # not the checkout, which has no jar.
           docker run -v "$PWD":/src:ro ashlar:test /bin/bash -c \
-            "pip3 install -q pytest && cp -r /src/tests /tmp/tests && cd /tmp && python3 -m pytest tests -q -p no:cacheprovider"
+            "pip3 install -q pytest && cp -r /src/tests /src/tools /tmp/ && cd /tmp && python3 -m pytest tests -q -p no:cacheprovider"
 
       # Cache test data to avoid repeated download
       - uses: actions/cache@v4
