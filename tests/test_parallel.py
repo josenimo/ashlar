@@ -137,7 +137,12 @@ def _alive(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return True
+    # An orphan nobody reaps (pytest as PID 1 in CI's container) lingers as a zombie: it has exited.
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 def test_workers_exit_when_parent_dies(tmp_path):
@@ -158,6 +163,7 @@ def test_workers_exit_when_parent_dies(tmp_path):
     assert not survivors
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes through chmod 555 (CI container)")
 def test_unwritable_cwd_names_directory(tmp_path, monkeypatch):
     ro = tmp_path / "ro"
     ro.mkdir()
