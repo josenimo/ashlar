@@ -149,8 +149,8 @@ class TilePool:
                     result = future.result()
                 except concurrent.futures.process.BrokenProcessPool:
                     print(
-                        "ashlar: a parallel worker died (killed, out of memory or crashed);"
-                        f" item {item!r} was pending",
+                        "ashlar: a parallel worker died (killed, out of memory or crashed)"
+                        f" during {fn.__name__}; item {item!r} was pending",
                         file=sys.stderr,
                     )
                     exitcodes = self._exitcodes()
