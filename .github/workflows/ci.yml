@@ -56,6 +56,7 @@ jobs:
           rm -f exemplar-001.ome.tif
           docker run -v "$PWD":/data ashlar:test /bin/bash -c "cd /data; \
             ashlar $imgs -m 30 --dfp $dfp --ffp $ffp -o exemplar-001.ome.tif \
+              --jobs 2 --fixed-uuid \
               --qc-output qc --report qc/report.pdf"
         env:
           imgs: 'exemplar-001-cycle-06.ome.tiff exemplar-001-cycle-07.ome.tiff exemplar-001-cycle-08.ome.tiff'
